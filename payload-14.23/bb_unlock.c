@@ -1,37 +1,31 @@
 
 /*
- * Bloodborne 1.09 — FPS-unlock + optional 1440p payload for PS5 FW 14.23.
- * Version 2. Built with the MODERN sdk-nxg (prospero-clang), same family
- * as NexHEN/elfldr-nxg and this user's BrowserPS5 boot.elf. The old
- * libhijacker daemon cannot run on 14.23 (kernel offsets stop at FW 4.51,
- * old CRT crashes before main(), daemon.elf over the elfldr size limit).
+ * Bloodborne 1.09 — FPS-unlock payload for PS5 FW 14.23. Version 3.
+ * Built with the MODERN sdk-nxg (prospero-clang), same family as
+ * NexHEN/elfldr-nxg and this user's BrowserPS5 boot.elf. sdk-nxg ships
+ * 14.xx kernel offsets, so 14.23 works here even though fps60 /
+ * ps-patch-system / NeoEnabler binaries (13.60-tested, 359KB-7.9MB)
+ * neither support 14.23 nor fit the 14.23 elfldr size limit.
  *
- * v2 changelog (after the v1 field test showed "game not found" while the
- * game was running at 29.95 fps):
- *  - Detection rewritten. v1 listed PIDs with a raw mdbg PROCESS_LIST
- *    (no authid raise, unlike sdk-nxg's own mdbg helpers) and then called
- *    kernel_dynlib_handle() for every PID, silently skipping failures —
- *    on 14.23 it matched nothing. v2 uses the method proven by modern
- *    payloads (eladharels/ps5-60fps fps60/platform_ps5.c and the sdk-nxg
- *    list_processes sample): sysctl KERN_PROC for pid + ki_comm name,
- *    sceKernelGetAppInfo() for the title id, sceSystemService running
- *    big-app title as fallback, sole "eboot.bin" process as last resort.
- *  - Writes go straight through kernel_proc_copyin (mdbg first, direct
- *    map fallback for 14.00+ execute-only pages), no suspend kick —
- *    exactly like fps60. No daemon, no pad input, no 120Hz shellcode.
- *  - FPS: Lance McDonald's table MINUS the 1/60 float lock block, plus
- *    the old daemon's No-Vsync writes — frames unlocked, not capped.
- *  - 2K variant (BB_RES_MODE=2): Kyo's full 1440p resolution patch as
- *    shipped in gasb07/NeoEnabler (xml/Bloodborne_CUSA00900.xml, the
- *    "1440p (PS4 Pro mode)" entry): 67 fixed writes + 5 pattern-masked
- *    writes found by scanning the module. The old two-word hack alone
- *    was not enough. NOTE: that patch was written for PS4-Pro-mode
- *    presentation; on PS5 back-compat it is expected to take effect,
- *    but the first real-console run is the test — check the log.
- *  - param.sfo APP_VER reader fixed to the real SFO layout
- *    (magic 0x46535000, header fields, 16-byte index entries).
- *  - Full diagnostics in /data/bb-unlock.log: foreground app, every
- *    eboot.bin process, candidate modules, read-before bytes, failures.
+ * v3 applies the fps60 patcher method (eladharels/ps5-60fps, FW 13.60)
+ * adapted to this one-shot payload:
+ *  - watcher polls for the game; patch applies when the game STARTS
+ *    (transition not-running -> running), not onto a long-running game.
+ *  - every address is resolved first; bytes are read before each write
+ *    and logged; a line already holding the patch bytes is skipped
+ *    (idempotent); any read failure or write failure aborts that table
+ *    immediately and is reported (no blind continuing).
+ *  - strict gates before ANY write: ELF magic at module base and
+ *    param.sfo APP_VER == 01.09 are REQUIRED (v2 only warned).
+ *    v2 field result: detection worked and writes landed, then the
+ *    game SIGSEGV'd on return — v3's gates + read-before log exist to
+ *    pin down which write (if any) is bad on this console.
+ *
+ * Variants (BB_RES_MODE):
+ *   0 = fps-only safe test (Lance table, no preamble/extras/res)
+ *   1 = full native (preamble + fps + motion-blur/chromatic off + no-vsync)
+ *   2 = full + Kyo 1440p (NeoEnabler xml, PS4-Pro-mode patch; test item)
+ *   3 = 1080p two-word (kept from v2)
  *
  * Delivery on 14.23: send ONE elf raw TCP to PS5_IP:9021 (elfldr-nxg).
  * Keep < 120000 bytes, entry == 0x0 (build.sh enforces both).
@@ -231,11 +225,10 @@ static unsigned long module_base(int pid, const char *elf, unsigned long *out_si
     }
     return module_base_manual(pid, elf, out_size, verbose);
 }
-
 static int g_diagnosed = 0;
 /* Find the Bloodborne process. Returns 1 when pid/base/title are filled. */
 static int find_target(int *out_pid, unsigned long *out_base, unsigned long *out_size,
-                       char *title_out, size_t title_sz) {
+                       char *title_out, size_t title_sz, int verbose) {
     proc_list_t pl;
     struct kinfo_proc *ki;
     char *cur = NULL;
@@ -314,7 +307,7 @@ static int find_target(int *out_pid, unsigned long *out_base, unsigned long *out
     }
     if (cand_pid < 0) return 0;
     unsigned long sz = 0;
-    unsigned long base = module_base(cand_pid, "eboot.bin", &sz, 1);
+    unsigned long base = module_base(cand_pid, "eboot.bin", &sz, verbose);
     if (!base) {
         log_line("candidate pid=%d title=%s but eboot.bin base not readable yet (still loading?)",
                  cand_pid, cand_title);
@@ -324,8 +317,6 @@ static int find_target(int *out_pid, unsigned long *out_base, unsigned long *out
     snprintf(title_out, title_sz, "%s", cand_title);
     return 1;
 }
-
-
 /* ---- patch tables (from original game_patch.cpp DoPatch_Bloodborne109) ---- */
 static const bb_patch_t g_preamble[] = {
     { 0x04d99138, (const unsigned char[]){0x00,0x00,0x00,0x00}, 4 },
@@ -479,7 +470,6 @@ static const bb_patch_t g_no_vsync[] = {
 };
 static const unsigned g_no_vsync_count = sizeof(g_no_vsync)/sizeof(g_no_vsync[0]);
 
-
 /* ---- 1440p tables (Kyo via NeoEnabler, 2K variant only) ---- */
 #if BB_RES_MODE == 2
 static const bb_patch_t g_res1440[] = {
@@ -579,15 +569,41 @@ static const bb_mask_t g_res_masks[] = {
 static const unsigned g_res_masks_count = sizeof(g_res_masks)/sizeof(g_res_masks[0]);
 #endif
 
-static int apply_table(int pid, unsigned long text_base, const bb_patch_t *t, unsigned n, const char *name) {
-    int ok = 0, fail = 0;
+static void hex16(char *out, size_t outsz, const unsigned char *p, unsigned long n) {
+    size_t o = 0;
+    if (n > 16) n = 16;
+    for (unsigned long i = 0; i < n && o + 3 < outsz; i++) o += snprintf(out + o, outsz - o, "%02x", p[i]);
+    out[o] = 0;
+}
+
+/* fps60 patcher_apply style: resolve all, read-before + log each line,
+ * skip if already patched, abort table on first failure. */
+static int apply_table_checked(int pid, unsigned long text_base, const bb_patch_t *t,
+                               unsigned n, const char *name) {
+    int ok = 0, skipped = 0;
     for (unsigned i = 0; i < n; i++) {
         unsigned long addr = text_base + (t[i].off - BB_NO_ASLR_BASE);
-        if (kernel_proc_copyin(pid, t[i].data, addr, t[i].len) == 0) ok++;
-        else { fail++; log_line("  write FAILED %s[%u] @0x%lx len=%lu errno=%d", name, i, addr, t[i].len, errno); }
+        unsigned char *before = calloc(1, t[i].len ? t[i].len : 1);
+        if (!before) { log_line("%s: OOM at line %u — aborting table", name, i); return -1; }
+        if (kernel_proc_copyout(pid, addr, before, t[i].len) != 0) {
+            log_line("%s line %u @0x%lx (+0x%lx) READ FAILED errno=%d — aborting (no writes after this)",
+                     name, i, addr, t[i].off - BB_NO_ASLR_BASE, errno);
+            free(before); return -1;
+        }
+        char hb[64]; hex16(hb, sizeof(hb), before, t[i].len);
+        if (!memcmp(before, t[i].data, t[i].len)) {
+            log_line("%s line %u @+0x%lx already patched (skip) was=%s", name, i, t[i].off - BB_NO_ASLR_BASE, hb);
+            free(before); skipped++; continue;
+        }
+        int r = kernel_proc_copyin(pid, t[i].data, addr, t[i].len);
+        log_line("%s line %u @+0x%lx len=%lu was=%s write=%d%s", name, i,
+                 t[i].off - BB_NO_ASLR_BASE, t[i].len, hb, r, r ? " FAILED" : "");
+        free(before);
+        if (r) { log_line("%s: aborting table at line %u", name, i); return -1; }
+        ok++;
     }
-    log_line("%s: %d ok, %d failed", name, ok, fail);
-    return fail;
+    log_line("%s: applied %d, already-patched %d, failed 0", name, ok, skipped);
+    return 0;
 }
 
 /* Single-pattern scan over the module image (fps60 patcher_scan style). */
@@ -609,10 +625,10 @@ static int scan_pattern(int pid, unsigned long base, unsigned long limit,
         unsigned long avail = keep + got;
         if (avail >= plen) {
             for (unsigned long j = 0; j + plen <= avail; j++) {
-                int ok = 1;
-                for (unsigned long i = 0; i < plen; i++)
-                    if (!wild[i] && buf[j+i] != pat[i]) { ok = 0; break; }
-                if (ok) { *found = base + pos - keep + j; rc = 0; break; }
+                int m = 1;
+                for (unsigned long k = 0; k < plen; k++)
+                    if (!wild[k] && buf[j+k] != pat[k]) { m = 0; break; }
+                if (m) { *found = base + pos - keep + j; rc = 0; break; }
             }
             if (rc == 0) break;
         }
@@ -625,98 +641,123 @@ static int scan_pattern(int pid, unsigned long base, unsigned long limit,
 }
 
 #if BB_RES_MODE == 2
-static int apply_masks(int pid, unsigned long text_base, unsigned long mod_size) {
+static int apply_masks_checked(int pid, unsigned long text_base, unsigned long mod_size) {
     unsigned long limit = mod_size ? mod_size : (512ul*1024*1024);
     int fail = 0;
     for (unsigned i = 0; i < g_res_masks_count; i++) {
         unsigned long found = 0;
         if (scan_pattern(pid, text_base, limit, g_res_masks[i].pat, g_res_masks[i].wild,
                          g_res_masks[i].plen, &found) != 0) {
-            log_line("res1440 mask %u: pattern NOT FOUND (skipped)", i);
-            fail++;
-            continue;
+            log_line("res1440 mask %u: pattern NOT FOUND (table incomplete)", i);
+            fail++; continue;
         }
         unsigned long addr = found + (unsigned long)g_res_masks[i].off;
+        unsigned char before[32] = {0};
+        unsigned long vl = g_res_masks[i].vlen < sizeof(before) ? g_res_masks[i].vlen : sizeof(before);
+        char hb[64] = "-";
+        if (kernel_proc_copyout(pid, addr, before, vl) == 0) hex16(hb, sizeof(hb), before, vl);
         int r = kernel_proc_copyin(pid, g_res_masks[i].val, addr, g_res_masks[i].vlen);
-        log_line("res1440 mask %u: found @0x%lx (+0x%lx) write=%d", i, found,
-                 found - text_base, r);
+        log_line("res1440 mask %u: found @+0x%lx was=%s write=%d", i, found - text_base, hb, r);
         if (r) fail++;
     }
     return fail;
 }
 #endif
 
+/* STRICT gates: ELF magic at base + APP_VER 01.09 required. Returns 0 ok. */
+static int gates_ok(int pid, unsigned long text_base, const char *title) {
+    unsigned char hdr[16] = {0};
+    if (kernel_proc_copyout(pid, text_base, hdr, sizeof(hdr)) != 0) {
+        log_line("GATE FAIL: cannot read module base (errno=%d) — refusing to write", errno);
+        return -1;
+    }
+    log_line("eboot first16: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x",
+             hdr[0],hdr[1],hdr[2],hdr[3],hdr[4],hdr[5],hdr[6],hdr[7],
+             hdr[8],hdr[9],hdr[10],hdr[11],hdr[12],hdr[13],hdr[14],hdr[15]);
+    if (memcmp(hdr, "\x7f" "ELF", 4) != 0) {
+        log_line("GATE FAIL: no ELF magic at base 0x%lx — wrong base/process, refusing", text_base);
+        return -1;
+    }
+    char app_ver[16] = {0};
+    int rc = (title && title[0]) ? sfo_app_ver(title, app_ver, sizeof(app_ver)) : -1;
+    log_line("sfo %s APP_VER=%s rc=%d", title ? title : "(none)", rc == 0 ? app_ver : "?", rc);
+    if (rc != 0) {
+        log_line("GATE FAIL: APP_VER not readable — refusing (v2 warned and continued; v3 refuses)");
+        return -1;
+    }
+    if (strncmp(app_ver, "01.09", 5)) {
+        log_line("GATE FAIL: APP_VER=%s is not 01.09 — offsets are for 1.09 only", app_ver);
+        return -1;
+    }
+    log_line("gates OK: ELF magic present, APP_VER 01.09");
+    return 0;
+}
+
 int main(void) {
-    notify("Bloodborne unlock v2 started");
+    notify("Bloodborne unlock v3 started");
     logf = fopen("/data/bb-unlock.log", "a");
-    log_line("bb-unlock v2 starting pid=%d res_mode=%d (%dx%d)", (int)getpid(), BB_RES_MODE, BB_RES_W, BB_RES_H);
+    log_line("bb-unlock v3 starting pid=%d res_mode=%d (%dx%d)", (int)getpid(), BB_RES_MODE, BB_RES_W, BB_RES_H);
+    /* fps60-style watcher: wait for the game to START, then patch once.
+     * Poll fast (100ms) while waiting, like fps60's 10x/sec watcher. */
     int target = -1;
     unsigned long text_base = 0, mod_size = 0;
     char title[32] = {0};
-    for (int waited = 0; waited < 180 && target < 0; waited += 2) {
-        if (find_target(&target, &text_base, &mod_size, title, sizeof(title))) break;
+    int elapsed_ms = 0;
+    while (elapsed_ms < 180000 && target < 0) {
+        if (find_target(&target, &text_base, &mod_size, title, sizeof(title), 0)) break;
         target = -1;
-        if (waited == 0) {
-            log_line("Bloodborne not running yet — waiting (launch the game now)");
-            notify("BB unlock v2: waiting... launch Bloodborne now");
+        if (elapsed_ms == 0) {
+            log_line("waiting for Bloodborne to start (send payload, then launch game)");
+            notify("BB unlock v3: waiting... launch Bloodborne now");
         }
-        sleep(2);
+        usleep(100000);
+        elapsed_ms += 100;
     }
     if (target < 0) {
-        log_line("TIMEOUT: no Bloodborne process found in 180s (see scan lines above)");
-        notify("BB unlock v2: game not found — send /data/bb-unlock.log");
+        log_line("TIMEOUT 180s: Bloodborne never started/found (see log)");
+        notify("BB unlock v3: game not found — send /data/bb-unlock.log");
         if (logf) fclose(logf);
         return 1;
     }
-    log_line("target pid=%d title=%s text_base=0x%lx mod_size=0x%lx", target, title, text_base, mod_size);
-    /* Sanity: first bytes at module base should look like an ELF header. */
-    {
-        unsigned char hdr[16] = {0};
-        if (kernel_proc_copyout(target, text_base, hdr, sizeof(hdr)) == 0) {
-            log_line("eboot first16: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x",
-                     hdr[0],hdr[1],hdr[2],hdr[3],hdr[4],hdr[5],hdr[6],hdr[7],
-                     hdr[8],hdr[9],hdr[10],hdr[11],hdr[12],hdr[13],hdr[14],hdr[15]);
-        } else {
-            log_line("WARNING: cannot read module base (errno=%d) — continuing anyway", errno);
-        }
+    log_line("game started: pid=%d title=%s text_base=0x%lx mod_size=0x%lx", target, title, text_base, mod_size);
+    if (gates_ok(target, text_base, title) != 0) {
+        notify("BB unlock v3: safety gate refused — see log");
+        if (logf) fclose(logf);
+        return 1;
     }
-    /* Version gate via param.sfo APP_VER. */
-    {
-        char app_ver[16] = {0};
-        int rc = title[0] ? sfo_app_ver(title, app_ver, sizeof(app_ver)) : -1;
-        log_line("sfo %s APP_VER=%s rc=%d", title, rc == 0 ? app_ver : "?", rc);
-        if (rc == 0 && strncmp(app_ver, "01.09", 5)) {
-            log_line("REFUSING: APP_VER=%s is not 01.09 (offsets are for 1.09 only)", app_ver);
-            notify("BB unlock v2: wrong game version (need 1.09) — not patched");
-            if (logf) fclose(logf);
-            return 1;
-        }
-        if (rc != 0)
-            log_line("WARNING: could not verify APP_VER via SFO — patching on title match");
-    }
-    int fails = 0;
-    fails += apply_table(target, text_base, g_preamble, g_preamble_count, "preamble(skip logos+DLC)");
-    fails += apply_table(target, text_base, g_fps_unlock, g_fps_unlock_count, "fps-unlock(Lance table)");
-    fails += apply_table(target, text_base, g_motion_blur_off, g_motion_blur_off_count, "motion-blur-off");
-    fails += apply_table(target, text_base, g_chromatic_off, g_chromatic_off_count, "chromatic-off");
-    fails += apply_table(target, text_base, g_no_vsync, g_no_vsync_count, "no-vsync");
-#if BB_RES_MODE == 2
-    fails += apply_table(target, text_base, g_res1440, g_res1440_count, "res1440(Kyo bytes)");
-    fails += apply_masks(target, text_base, mod_size);
+    int rc = 0;
+#if BB_RES_MODE == 0
+    /* Safe isolation test: Lance FPS table only. */
+    if (apply_table_checked(target, text_base, g_fps_unlock, g_fps_unlock_count, "fps-unlock") != 0) rc = 1;
 #elif BB_RES_MODE == 3
     {
         unsigned int w = 1920, h = 1080;
         unsigned long a1 = text_base + (0x055289f8ULL - BB_NO_ASLR_BASE);
         unsigned long a2 = text_base + (0x055289fcULL - BB_NO_ASLR_BASE);
+        unsigned int bw = 0, bh = 0;
+        kernel_proc_copyout(target, a1, &bw, 4);
+        kernel_proc_copyout(target, a2, &bh, 4);
+        log_line("res1080 words was=%ux%u", bw, bh);
         int r1 = kernel_proc_copyin(target, &w, a1, 4);
         int r2 = kernel_proc_copyin(target, &h, a2, 4);
-        log_line("resolution 1920x1080 (two words): w=%d h=%d", r1, r2);
-        if (r1 || r2) fails++;
+        log_line("res1080 writes: w=%d h=%d", r1, r2);
+        if (r1 || r2) rc = 1;
     }
+    if (apply_table_checked(target, text_base, g_fps_unlock, g_fps_unlock_count, "fps-unlock") != 0) rc = 1;
+#else
+    if (apply_table_checked(target, text_base, g_preamble, g_preamble_count, "preamble") != 0) rc = 1;
+    else if (apply_table_checked(target, text_base, g_fps_unlock, g_fps_unlock_count, "fps-unlock") != 0) rc = 1;
+    else if (apply_table_checked(target, text_base, g_motion_blur_off, g_motion_blur_off_count, "motion-blur-off") != 0) rc = 1;
+    else if (apply_table_checked(target, text_base, g_chromatic_off, g_chromatic_off_count, "chromatic-off") != 0) rc = 1;
+    else if (apply_table_checked(target, text_base, g_no_vsync, g_no_vsync_count, "no-vsync") != 0) rc = 1;
+#if BB_RES_MODE == 2
+    else if (apply_table_checked(target, text_base, g_res1440, g_res1440_count, "res1440") != 0) rc = 1;
+    else if (apply_masks_checked(target, text_base, mod_size)) rc = 1;
 #endif
-    log_line("done fails=%d", fails);
-    if (fails == 0) notify("Bloodborne: FPS unlocked + patches applied (v2)");
-    else notify("Bloodborne v2: patched with errors — check /data/bb-unlock.log");
+#endif
+    log_line("done rc=%d", rc);
+    if (rc == 0) notify("Bloodborne: FPS unlocked + patches applied (v3)");
+    else notify("BB unlock v3: stopped on error — check /data/bb-unlock.log");
     if (logf) fclose(logf);
-    return fails ? 1 : 0;
+    return rc;
 }

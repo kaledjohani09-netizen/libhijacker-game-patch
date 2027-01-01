@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build Bloodborne 1.09 unlock payloads with modern sdk-nxg.
+# Build Bloodborne 1.09 unlock payloads (v3) with modern sdk-nxg.
 # usage: build.sh [out-dir]   (default: ./dist)
 # Requires PS5_PAYLOAD_SDK pointing at an installed sdk-nxg tree.
 #
@@ -7,9 +7,8 @@
 # at a non-zero address (main at 0). The proven BrowserPS5 boot.elf has
 # _start at 0x0 with entry==0x0. So we compile to .o and link manually
 # with crt1.o FIRST (same libs prospero-clang would add: -lc -lkernel_web
-# -lSceLibcInternal -lSceNet) plus -lSceSystemService for the v2
+# -lSceLibcInternal -lSceNet) plus -lSceSystemService for the v2+
 # foreground-app detection (sceSystemServiceGetAppIdOfRunningBigApp).
-# Verified locally against boot.c rebuild.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 out="${1:-$here/../dist}"
@@ -42,11 +41,14 @@ print(hex(struct.unpack_from('<Q',d,24)[0]))
   [ "$bytes" -lt 120000 ] || { echo "error: $name is $bytes bytes (>=120000, too large for 14.23 elfldr)" >&2; exit 1; }
   echo "  ok: $name entry=0x0 bytes=$bytes"
 }
-# Native resolution (FPS unlocked, no res change)
-build_one bb_unlock.elf -DBB_RES_MODE=0
-# 2K / QHD 2560x1440 (v2: Kyo full 1440p patch from NeoEnabler XML)
-build_one bb_unlock_2k.elf -DBB_RES_MODE=2 -DBB_RES_W=2560 -DBB_RES_H=1440
-# 1080p 1920x1080 (bonus, same mechanism)
+# v3 variants:
+#  bb_unlock.elf       fps-only safe test (Lance table only) — try FIRST
+#  bb_unlock_full.elf  full native (preamble+fps+extras, native res)
+#  bb_unlock_2k.elf    full + Kyo 1440p (PS4 Pro mode patch)
+#  bb_unlock_1080p.elf fps + 1920x1080 two-word
+build_one bb_unlock.elf       -DBB_RES_MODE=0
+build_one bb_unlock_full.elf  -DBB_RES_MODE=1
+build_one bb_unlock_2k.elf    -DBB_RES_MODE=2 -DBB_RES_W=2560 -DBB_RES_H=1440
 build_one bb_unlock_1080p.elf -DBB_RES_MODE=3 -DBB_RES_W=1920 -DBB_RES_H=1080
-(cd "$out" && sha256sum bb_unlock.elf bb_unlock_2k.elf bb_unlock_1080p.elf > SHA256SUMS.txt)
+(cd "$out" && sha256sum bb_unlock.elf bb_unlock_full.elf bb_unlock_2k.elf bb_unlock_1080p.elf > SHA256SUMS.txt)
 ls -lh "$out"
