@@ -1,11 +1,21 @@
 
 /*
- * Bloodborne 1.09 — FPS-unlock payload for PS5 FW 14.23. Version 6.
+ * Bloodborne 1.09 — FPS-unlock payload for PS5 FW 14.23. Version 7.
  * Built with the MODERN sdk-nxg (prospero-clang), same family as
  * NexHEN/elfldr-nxg and this user's BrowserPS5 boot.elf. sdk-nxg ships
  * 14.xx kernel offsets, so 14.23 works here even though fps60 /
  * ps-patch-system / NeoEnabler binaries (13.60-tested, 359KB-7.9MB)
  * neither support 14.23 nor fit the 14.23 elfldr size limit.
+ *
+ * v7 changes (field fixes from user crash-loop log, 2027-01-01):
+ *  - v6 15s audio delay REMOVED: it moved writes into mid-gameplay and
+ *    the game crashed right after 128/128 good writes; watcher re-patched
+ *    every relaunch = infinite crash loop. v7 applies at game START
+ *    (v5 timing, proven stable for hours) instead.
+ *  - Crash guard: if the game dies <60s after a successful apply,
+ *    auto-patch turns OFF for this boot and the payload exits.
+ *  - pid-exit detection debounced (3 misses); sysctl failure = alive.
+ *  - PERSISTENT watcher from v6 kept: send ONCE per console boot.
  *
  * v6 changes (field fixes, user report 2027-01-01):
  *  - PERSISTENT watcher: send ONCE per console boot; auto-patches every
@@ -757,10 +767,13 @@ static int gates_ok(int pid, unsigned long text_base, unsigned long mod_size, co
     return 0;
 }
 
-/* ---- v6 helpers: persistent watcher ---- */
+/* ---- v7 helpers: persistent watcher with crash-loop guard ---- */
 static int pid_exists(int pid) {
     proc_list_t pl;
-    if (proc_list_get(&pl)) return 0;
+    /* Transient sysctl failure must NOT look like "game exited" (v6 could
+     * false-trigger during heavy boot). Assume alive on failure; the
+     * monitor debounces real exits with 3 consecutive successful scans. */
+    if (proc_list_get(&pl)) return 1;
     struct kinfo_proc *ki; char *cur = NULL; int found = 0;
     while ((ki = proc_list_next(&pl, &cur))) {
         if ((int)ki->ki_pid == pid) { found = 1; break; }
@@ -804,15 +817,21 @@ static int apply_patches_for(int target, unsigned long text_base, unsigned long 
 }
 
 int main(void) {
-    notify("Bloodborne unlock v6 started");
+    notify("Bloodborne unlock v7 started");
     logf = fopen("/data/bb-unlock.log", "a");
-    log_line("bb-unlock v6 starting pid=%d res_mode=%d (%dx%d) - persistent watcher: send ONCE per console boot, auto-patches every game launch",
+    log_line("bb-unlock v7 starting pid=%d res_mode=%d (%dx%d) - persistent watcher: send ONCE per console boot, auto-patches every game launch",
              (int)getpid(), BB_RES_MODE, BB_RES_W, BB_RES_H);
-    /* v6 PERSISTENT watcher (fixes: "must resend after closing game"):
-     * send once, stay resident. Each launch: detect -> 15s audio-init
-     * delay -> gates -> apply -> monitor pid until it exits -> re-arm.
-     * No resend needed between launches. Do NOT send twice (two watchers
-     * would both apply; idempotent skip makes it harmless but wasteful). */
+    /* v7 = v5 apply timing (patch at game START, proven stable for hours)
+     * + v6 persistent watcher + crash-loop guard.
+     * v6's 15s audio delay moved writes into mid-gameplay (hot code paths)
+     * and the game crashed right after writing; the watcher then
+     * re-patched every relaunch = infinite crash loop (user log 2027-01-01:
+     * 128/128 writes ok, game exited immediately after "done rc=0").
+     * v7: (1) no delay - apply at detection like v5; (2) if the game dies
+     * within 60s of a successful apply, auto-patch turns OFF for this boot
+     * and the payload exits (breaks the loop; reboot + resend to retry);
+     * (3) pid-exit detection debounced (3 consecutive misses) and treats
+     * transient sysctl failure as alive. */
     for (;;) {
         int target = -1;
         unsigned long text_base = 0, mod_size = 0;
@@ -823,7 +842,7 @@ int main(void) {
             target = -1;
             if (!announced) {
                 log_line("waiting for Bloodborne to start (send payload once, then launch game anytime)");
-                notify("BB unlock v6: waiting... launch Bloodborne");
+                notify("BB unlock v7: waiting... launch Bloodborne");
                 announced = 1;
             }
             usleep(100000);
@@ -832,46 +851,37 @@ int main(void) {
                 log_line("still waiting for Bloodborne (%ds)...", waited_ms / 1000);
         }
         log_line("game started: pid=%d title=%s text_base=0x%lx mod_size=0x%lx", target, title, text_base, mod_size);
-        /* Audio-init delay (fixes: missing hit/roll SFX with patch):
-         * applying Lance's table while the game is still initializing
-         * audio consistently breaks event sounds (hits, rolls, footsteps)
-         * on real hardware and emulators. Wait 15s after first detection
-         * so audio is initialized before any write. If SFX still break,
-         * user workaround: one clean boot WITHOUT patch -> load save ->
-         * quit to main menu -> close game normally -> then patched boot. */
-        notify("BB unlock v6: game found - waiting for sound init (~15s), then patching");
-        log_line("audio-init delay: waiting 15s before gates/writes (avoids missing-SFX bug)");
-        int delay_ms = 0, gone = 0;
-        while (delay_ms < 15000) {
-            usleep(500000);
-            delay_ms += 500;
-            if (!pid_exists(target)) { gone = 1; break; }
-        }
-        if (gone) {
-            log_line("game exited during audio-init delay - back to watcher");
-            continue;
-        }
-        {   /* re-resolve base/size after delay (same pid, stable, but cheap) */
-            unsigned long s2 = 0;
-            unsigned long nb = module_base(target, "eboot.bin", &s2, 0);
-            if (nb) { text_base = nb; if (s2) mod_size = s2; }
-        }
         int rc = 0;
+        time_t t_apply = 0;
         if (gates_ok(target, text_base, mod_size, title) != 0) {
-            log_line("gates refused for pid=%d - NOT retrying on this launch; close game to re-arm watcher", target);
-            notify("BB unlock v6: safety gate refused - see log");
+            log_line("gates refused for pid=%d - no writes; watcher re-arms on next launch", target);
+            notify("BB unlock v7: safety gate refused - see log");
             rc = 1;
         } else {
             rc = apply_patches_for(target, text_base, mod_size);
+            t_apply = time(NULL);
             log_line("done rc=%d", rc);
-            if (rc == 0) notify("Bloodborne: FPS unlocked + patches applied (v6)");
-            else notify("BB unlock v6: stopped on error - check /data/bb-unlock.log");
+            if (rc == 0) notify("Bloodborne: FPS unlocked + patches applied (v7)");
+            else notify("BB unlock v7: stopped on error - check /data/bb-unlock.log");
         }
-        /* Monitor this pid until the game exits/crashes, then re-arm. */
+        /* Monitor this pid until it exits (3 consecutive successful scans
+         * without it), then re-arm - unless it died right after a good
+         * apply (crash-loop guard). */
         log_line("watching pid=%d until it exits (close game anytime; next launch auto-patches)", target);
-        while (pid_exists(target)) usleep(1000000);
-        log_line("game pid=%d exited - watcher re-armed for next launch", target);
-        notify("BB unlock v6: game closed - launch again, patch reapplies automatically");
+        int misses = 0;
+        while (misses < 3) {
+            usleep(1000000);
+            if (pid_exists(target)) misses = 0; else misses++;
+        }
+        long alive_s = t_apply ? (long)(time(NULL) - t_apply) : -1;
+        if (rc == 0 && alive_s >= 0 && alive_s < 60) {
+            log_line("CRASH GUARD: game pid=%d died %lds after patch - auto-patch OFF for this boot (loop broken). Reboot console, resend, and launch game so patch lands at title screen.", target, alive_s);
+            notify("BB unlock v7: game crashed after patch - auto-patch OFF. Reboot + resend, patch at title screen");
+            if (logf) fclose(logf);
+            return 1;
+        }
+        log_line("game pid=%d exited (alive %lds after apply) - watcher re-armed for next launch", target, alive_s);
+        notify("BB unlock v7: game closed - launch again, patch reapplies automatically");
     }
     return 0; /* unreachable */
 }

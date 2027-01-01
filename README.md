@@ -18,6 +18,8 @@
 > sounds go missing. See Troubleshooting rows "Sound effects missing" and
 > "Must resend after closing the game".
 
+> **v7 update (2027-01-01, crash-loop fix):** v6's 15-second audio delay caused an infinite crash loop on the test console (log proof: 128/128 writes OK, game exited immediately after every apply, watcher re-patched each relaunch). v7 removes the delay (applies at game start, the proven v5 timing), keeps the persistent watcher (send once per boot), and adds a crash guard: if the game dies within 60 seconds of a successful apply, auto-patch turns itself OFF for that boot instead of looping. **v6 is deprecated — do not use it.**
+
 ---
 
 ## Table of Contents
@@ -353,6 +355,8 @@ after each boot if you want it again.
 
 | Sound effects missing / quiet (hits, rolls, footsteps) with patch on | Known Lance-patch side effect: applying the table while the game is still initializing audio breaks event SFX. Works fine without patch | Use **v6** (15s audio-init delay). If SFX still break: one clean boot **without** patch → load save → quit to main menu → close game **normally** (don't force-kill) → then patched boot. Changing audio language in settings also forces audio reload |
 | Must resend payload after closing/reopening the game | v5 exited after one apply (one-shot). Fixed in v6 | Use **v6**: send **once per console boot**, keep it resident. It re-arms automatically on every launch. Don't send it twice |
+
+| Game crashes right after patch (v6 crash loop) | v6's 15s audio delay moved writes into mid-gameplay (hot code); game died after 128/128 good writes and the watcher re-patched every relaunch | Use **v7**: no delay, applies at game start like proven v5. Crash guard: if the game dies <60s after a good apply, auto-patch turns OFF for that boot (reboot + resend to retry). Always launch game from title screen right after sending |
 
 General rule: **the log block is the diagnosis.** Notifications tell you
 *that* something happened; the log tells you *what*, line by line.
