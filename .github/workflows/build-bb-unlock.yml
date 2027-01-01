@@ -1,0 +1,64 @@
+name: Build Bloodborne unlock payload (14.23, sdk-nxg)
+
+# Same toolchain as this user's BrowserPS5-14.xx-14.23 workflow:
+# modern ps-payload-dev/sdk-nxg (prospero-clang) — the old
+# ps5-payload-sdk v0.50 CRT crashes on 14.23 before main().
+# Builds ONE-SHOT payloads (no daemon): find Bloodborne 1.09,
+# suspend, write patches, resume. Enforces <120000 bytes for the
+# 14.23 elfldr transfer limit and entry == 0x0.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "payload-14.23/**"
+      - ".github/workflows/build-bb-unlock.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out this repository
+        uses: actions/checkout@v4
+
+      - name: Install build tools (LLVM 20)
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq wget gpg
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm-snapshot.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm-snapshot.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-20 main" | sudo tee /etc/apt/sources.list.d/llvm-20.list >/dev/null
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq llvm-20 lld-20 clang-20
+
+      - name: Install modern sdk-nxg (PS5_PAYLOAD_SDK)
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://github.com/ps-payload-dev/sdk-nxg "$RUNNER_TEMP/sdk-nxg"
+          export LLVM_CONFIG=/usr/bin/llvm-config-20
+          export DESTDIR="$RUNNER_TEMP/sdk5"
+          NO_SETENV=1 make -C "$RUNNER_TEMP/sdk-nxg" ps5 clean install
+          test -x "$RUNNER_TEMP/sdk5/bin/prospero-clang"
+          test -f "$RUNNER_TEMP/sdk5/target/lib/crt1.o"
+          echo "PS5_PAYLOAD_SDK=$RUNNER_TEMP/sdk5" >> "$GITHUB_ENV"
+          echo "PATH=$RUNNER_TEMP/sdk5/bin:$PATH" >> "$GITHUB_ENV"
+
+      - name: Build payloads (native + 2K)
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash payload-14.23/build.sh "$RUNNER_TEMP/dist"
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Bloodborne-109-unlock-14.23
+          path: ${{ runner.temp }}/dist/*
+          if-no-files-found: error
+          retention-days: 90
