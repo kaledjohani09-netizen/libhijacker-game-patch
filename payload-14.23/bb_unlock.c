@@ -1,53 +1,56 @@
 
 /*
- * Bloodborne 1.09 (CUSA00900 + regions) — FPS-unlock + optional 2K payload
- * for PS5 firmware 14.23. Built with the MODERN sdk-nxg (prospero-clang),
- * the same toolchain family as NexHEN/elfldr-nxg — exactly like this
- * user's BrowserPS5 boot.elf. The old libhijacker daemon cannot do this:
- * its kernel offsets stop at FW 4.51 (offsets.cpp: V300..V451 only, allproc
- * returns -1 above that), its CRT is the old ps5-payload-sdk, and its
- * daemon.elf is far over the 14.23 elfldr ~130-147KB transfer limit.
+ * Bloodborne 1.09 — FPS-unlock + optional 1440p payload for PS5 FW 14.23.
+ * Version 2. Built with the MODERN sdk-nxg (prospero-clang), same family
+ * as NexHEN/elfldr-nxg and this user's BrowserPS5 boot.elf. The old
+ * libhijacker daemon cannot run on 14.23 (kernel offsets stop at FW 4.51,
+ * old CRT crashes before main(), daemon.elf over the elfldr size limit).
  *
- * What this does (one-shot, no daemon, no pad input needed):
- *   1. Finds the running Bloodborne eboot.bin process by scanning PIDs
- *      (mdbg PROCESS_LIST) and matching the dynlib path .../eboot.bin.
- *   2. Confirms CUSA00900-family + APP_VER 01.09 via param.sfo in the
- *      game's appmeta (same check the old daemon did in get_app_info).
- *      If the SFO check cannot run, it still patches (path match is the
- *      primary gate) and logs that fact — see README.
- *   3. Suspends the game process (mdbg ARG2_CMD kick, cmd=16/value=3 —
- *      the exact mechanism the old dbg::suspend/resume used), writes the
- *      patch tables with kernel_proc_copyin (sdk-nxg handles the 14.00+
- *      execute-only pages: mdbg first, direct-map fallback), resumes.
- *   4. FPS: applies Lance McDonald's 60FPS table MINUS the parts that
- *      hard-lock the frame time (the 1/60 float block stays OUT), plus
- *      the No-Vsync writes — i.e. frames are unlocked, not capped at 60.
- *      On a 120Hz display this behaves like the old 120Hz mode; on 60Hz
- *      it runs at display rate. Motion-blur / chromatic-aberration
- *      removal from the old daemon defaults is included.
- *   5. Resolution: BB_RES_MODE compile-time / env choice:
- *        0 = native (default, untouched)
- *        1 = 720p  (old daemon's 1280x720 writes at 0x055289f8)
- *        2 = 2K/QHD 2560x1440 (same two words, experimental)
- *        3 = 1080p 1920x1080 (same two words)
- *      Built variants: bb_unlock.elf (native res) and bb_unlock_2k.elf.
- *      Send ONE of them per boot, before launching the game (or while
- *      the game is at the title screen — it waits up to 180s).
+ * v2 changelog (after the v1 field test showed "game not found" while the
+ * game was running at 29.95 fps):
+ *  - Detection rewritten. v1 listed PIDs with a raw mdbg PROCESS_LIST
+ *    (no authid raise, unlike sdk-nxg's own mdbg helpers) and then called
+ *    kernel_dynlib_handle() for every PID, silently skipping failures —
+ *    on 14.23 it matched nothing. v2 uses the method proven by modern
+ *    payloads (eladharels/ps5-60fps fps60/platform_ps5.c and the sdk-nxg
+ *    list_processes sample): sysctl KERN_PROC for pid + ki_comm name,
+ *    sceKernelGetAppInfo() for the title id, sceSystemService running
+ *    big-app title as fallback, sole "eboot.bin" process as last resort.
+ *  - Writes go straight through kernel_proc_copyin (mdbg first, direct
+ *    map fallback for 14.00+ execute-only pages), no suspend kick —
+ *    exactly like fps60. No daemon, no pad input, no 120Hz shellcode.
+ *  - FPS: Lance McDonald's table MINUS the 1/60 float lock block, plus
+ *    the old daemon's No-Vsync writes — frames unlocked, not capped.
+ *  - 2K variant (BB_RES_MODE=2): Kyo's full 1440p resolution patch as
+ *    shipped in gasb07/NeoEnabler (xml/Bloodborne_CUSA00900.xml, the
+ *    "1440p (PS4 Pro mode)" entry): 67 fixed writes + 5 pattern-masked
+ *    writes found by scanning the module. The old two-word hack alone
+ *    was not enough. NOTE: that patch was written for PS4-Pro-mode
+ *    presentation; on PS5 back-compat it is expected to take effect,
+ *    but the first real-console run is the test — check the log.
+ *  - param.sfo APP_VER reader fixed to the real SFO layout
+ *    (magic 0x46535000, header fields, 16-byte index entries).
+ *  - Full diagnostics in /data/bb-unlock.log: foreground app, every
+ *    eboot.bin process, candidate modules, read-before bytes, failures.
  *
- * Delivery on 14.23: send with tools/start-all style raw TCP to
- * 127.0.0.1:9021 (elfldr-nxg). Keep this ELF < 120000 bytes (workflow
- * enforces it). Log: /data/bb-unlock.log + on-screen notifications.
+ * Delivery on 14.23: send ONE elf raw TCP to PS5_IP:9021 (elfldr-nxg).
+ * Keep < 120000 bytes, entry == 0x0 (build.sh enforces both).
+ * Log: /data/bb-unlock.log + on-screen notifications.
  */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdarg.h>
+#include <stddef.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/sysctl.h>
+#include <sys/proc.h>
+#include <sys/user.h>
 #include <ps5/kernel.h>
-#include <ps5/mdbg.h>
 #include <ps5/klog.h>
 
 #ifndef BB_RES_MODE
@@ -75,41 +78,255 @@ static void log_line(const char *fmt, ...) {
     printf("%s\n", buf);
 }
 
-/* ---- mdbg raw calls (old libhijacker args.hpp layout, proven on FW<=4.51;
- *      the syscall itself SYS_mdbg_call=573 is what sdk-nxg uses too) ---- */
-typedef struct { unsigned long type; unsigned long cmd; unsigned char pad[16]; } dbg_arg1_t;
-typedef struct { int pid; unsigned long src; unsigned long dst; unsigned long len; unsigned char pad[32]; } dbg_memop_t;
-typedef struct { unsigned long buf; unsigned long length; unsigned char pad[48]; } dbg_list_t;
-typedef struct { unsigned long pid; unsigned long pad1; unsigned long cmd; unsigned long pad2; unsigned long value; unsigned char pad[44]; } dbg_kick_t;
-typedef struct { long err; unsigned long length; unsigned char pad[16]; } dbg_arg3_t;
-extern long ps_syscall(long n, ...);
-#define SYS_MDBG_CALL 573
-#define MDBG_PROCESS_LIST 0x14
-#define MDBG_ARG2_KICK 0x1e
-static int mdbg_raw(unsigned long cmd, void *a2) {
-    dbg_arg1_t a1; memset(&a1, 0, sizeof(a1)); a1.type = 1; a1.cmd = cmd;
-    dbg_arg3_t a3; memset(&a3, 0, sizeof(a3));
-    long r = ps_syscall(SYS_MDBG_CALL, &a1, a2, &a3);
-    if (r < 0) return -1;
-    return (int)a3.length;
-}
-static int list_pids(int *buf, int cap) {
-    dbg_list_t a2; memset(&a2, 0, sizeof(a2));
-    a2.buf = (unsigned long)buf; a2.length = (unsigned long)cap;
-    int n = mdbg_raw(MDBG_PROCESS_LIST, &a2);
-    return n < 0 ? -1 : n;
-}
-static void kick_process(int pid, int suspend_) {
-    dbg_kick_t a2; memset(&a2, 0, sizeof(a2));
-    a2.pid = (unsigned long)(unsigned)pid; a2.cmd = 16; a2.value = suspend_ ? 3 : 3;
-    (void)mdbg_raw(MDBG_ARG2_KICK, &a2);
-}
-/* NOTE: old dbg::suspend and dbg::resume both used value=3 (the kick
- * toggles). We call kick once to suspend and once to resume, exactly
- * like SuspendApp/ResumeApp did around the patch writes. */
-
 typedef struct { unsigned long off; const unsigned char *data; unsigned long len; } bb_patch_t;
+typedef struct { const unsigned char *pat; const unsigned char *wild; unsigned long plen;
+                 const unsigned char *val; unsigned long vlen; long off; } bb_mask_t;
 #define BB_NO_ASLR_BASE 0x400000ULL
+
+/* ---- app info (sdk-nxg list_processes sample layout for PROSPERO) ---- */
+typedef struct app_info {
+    uint32_t app_id;
+    uint64_t unknown1;
+    uint32_t app_type;
+    char     title_id[10];
+    char     unknown2[0x3c];
+} app_info_t;
+extern int sceKernelGetAppInfo(pid_t pid, app_info_t *info);
+extern int sceSystemServiceGetAppIdOfRunningBigApp(void);
+extern int sceSystemServiceGetAppTitleId(int app_id, char *title_id);
+
+/* Bloodborne title ids: old daemon list + NeoEnabler XML list. */
+static int is_bb_title(const char *tid) {
+    static const char *ids[] = {"CUSA00900","CUSA00207","CUSA00208","CUSA00299",
+                                "CUSA01363","CUSA03014","CUSA03023","CUSA03173",
+                                "CUSA03179"};
+    if (!tid) return 0;
+    for (unsigned i = 0; i < sizeof(ids)/sizeof(ids[0]); i++)
+        if (!strncmp(tid, ids[i], 9)) return 1;
+    return 0;
+}
+static int title_printable(const char *t) {
+    if (!t || !t[0]) return 0;
+    for (int i = 0; i < 9 && t[i]; i++)
+        if (t[i] < 0x20 || t[i] >= 0x7f) return 0;
+    return 1;
+}
+
+/* ---- param.sfo APP_VER (real layout: magic 0x46535000; u32 key_off @8,
+ *      u32 data_off @12, u32 count @16; 16-byte index entries @0x20:
+ *      u16 key_rel, u16 fmt, u32 len, u32 maxlen, u32 data_rel) ---- */
+static int sfo_app_ver(const char *title_id, char *out, size_t outsz) {
+    char path[512];
+    snprintf(path, sizeof(path), "/system_data/priv/appmeta/%s/param.sfo", title_id);
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) < 0 || st.st_size < 0x200 || st.st_size > 1024*1024) { close(fd); return -1; }
+    unsigned char *buf = malloc(st.st_size);
+    if (!buf) { close(fd); return -1; }
+    ssize_t got = read(fd, buf, st.st_size); close(fd);
+    if (got < 0x200) { free(buf); return -1; }
+    unsigned int magic   = *(unsigned int*)(buf+0x00);
+    unsigned int key_off = *(unsigned int*)(buf+0x08);
+    unsigned int data_off= *(unsigned int*)(buf+0x0c);
+    unsigned int count   = *(unsigned int*)(buf+0x10);
+    if (magic != 0x46535000u || count > 512) { free(buf); return -1; }
+    for (unsigned i = 0; i < count; i++) {
+        unsigned char *e = buf + 0x20 + i*16;
+        if (e + 16 > buf + got) break;
+        unsigned short krel = *(unsigned short*)(e+0x00);
+        unsigned int vlen   = *(unsigned int*)(e+0x04);
+        unsigned int rel    = *(unsigned int*)(e+0x0c) + data_off;
+        unsigned int kpos   = key_off + krel;
+        if (kpos >= (unsigned)got || rel + vlen > (unsigned)got) continue;
+        if (!strncmp((const char*)(buf+kpos), "APP_VER", 8)) {
+            size_t c = vlen < outsz-1 ? vlen : outsz-1;
+            memcpy(out, buf+rel, c); out[c] = 0;
+            free(buf); return 0;
+        }
+    }
+    free(buf); return -1;
+}
+
+/* ---- process list via sysctl (fps60 / sdk sample method) ---- */
+typedef struct { char *buf; size_t size; } proc_list_t;
+static int proc_list_get(proc_list_t *pl) {
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PROC, 0};
+    if (sysctl(mib, 4, NULL, &pl->size, NULL, 0)) return -1;
+    pl->size += pl->size / 4;
+    if (!(pl->buf = malloc(pl->size))) return -1;
+    if (sysctl(mib, 4, pl->buf, &pl->size, NULL, 0)) { free(pl->buf); pl->buf = NULL; return -1; }
+    return 0;
+}
+static struct kinfo_proc *proc_list_next(proc_list_t *pl, char **cursor) {
+    if (!*cursor) *cursor = pl->buf;
+    if (*cursor >= pl->buf + pl->size) return NULL;
+    struct kinfo_proc *ki = (struct kinfo_proc*)*cursor;
+    if (ki->ki_structsize <= 0 || (size_t)ki->ki_structsize > pl->size) return NULL;
+    *cursor += ki->ki_structsize;
+    return ki;
+}
+
+/* Foreground big app: returns 0 and fills id/tid when a game is foreground. */
+static int running_big_app(int *app_id, char *tid, size_t len) {
+    char buf[32] = {0};
+    int id = sceSystemServiceGetAppIdOfRunningBigApp();
+    if (id <= 0) return -1;
+    *app_id = id;
+    tid[0] = 0;
+    if (sceSystemServiceGetAppTitleId(id, buf)) return 0;
+    buf[sizeof(buf)-1] = 0;
+    snprintf(tid, len, "%s", buf);
+    return 0;
+}
+
+/* ---- module base: SDK helper first, manual dynlib walk as fallback ---- */
+typedef struct dynlib_obj_head {
+    unsigned long next;
+    unsigned long path;
+    unsigned long unknown0[2];
+    unsigned int  refcount;
+    unsigned long handle;
+    unsigned long mapbase;
+    unsigned long mapsize;
+} dynlib_obj_head_t;
+#define DYNLIB_PATH    offsetof(dynlib_obj_head_t, path)
+#define DYNLIB_MAPBASE offsetof(dynlib_obj_head_t, mapbase)
+#define DYNLIB_MAPSIZE offsetof(dynlib_obj_head_t, mapsize)
+#define PROC_DYNLIB_LIST 0x3e8
+
+static unsigned long module_base_manual(int pid, const char *elf, unsigned long *out_size, int verbose) {
+    unsigned long kproc = kernel_get_proc(pid);
+    unsigned long obj = 0;
+    if (!kproc) return 0;
+    if (kernel_copyout(kproc + PROC_DYNLIB_LIST, &obj, sizeof(obj)) < 0) return 0;
+    int n = 0;
+    while (obj && n < 64) {
+        unsigned long next = 0, pathp = 0, base = 0, sz = 0;
+        char path[256] = {0};
+        if (kernel_copyout(obj, &next, sizeof(next)) < 0) break;
+        if (kernel_copyout(obj + DYNLIB_PATH, &pathp, sizeof(pathp)) == 0 && pathp)
+            kernel_copyout(pathp, path, sizeof(path)-1);
+        kernel_copyout(obj + DYNLIB_MAPBASE, &base, sizeof(base));
+        kernel_copyout(obj + DYNLIB_MAPSIZE, &sz, sizeof(sz));
+        if (verbose) log_line("  pid %d module %d: %s base=0x%lx size=0x%lx", pid, n, path, base, sz);
+        const char *b = strrchr(path, '/');
+        b = b ? b + 1 : path;
+        if (base && !strcmp(b, elf)) { if (out_size) *out_size = sz; return base; }
+        obj = next; n++;
+    }
+    return 0;
+}
+static unsigned long module_base(int pid, const char *elf, unsigned long *out_size, int verbose) {
+    unsigned int h = 0;
+    if (out_size) *out_size = 0;
+    if (kernel_dynlib_handle(pid, elf, &h) == 0) {
+        unsigned long b = kernel_dynlib_mapbase_addr(pid, h);
+        if (b) {
+            unsigned long sz = 0;
+            module_base_manual(pid, elf, &sz, verbose); /* size + module log */
+            if (out_size) *out_size = sz;
+            return b;
+        }
+    }
+    return module_base_manual(pid, elf, out_size, verbose);
+}
+
+static int g_diagnosed = 0;
+/* Find the Bloodborne process. Returns 1 when pid/base/title are filled. */
+static int find_target(int *out_pid, unsigned long *out_base, unsigned long *out_size,
+                       char *title_out, size_t title_sz) {
+    proc_list_t pl;
+    struct kinfo_proc *ki;
+    char *cur = NULL;
+    int big_id = 0;
+    char big_tid[32] = "";
+    int have_big = (running_big_app(&big_id, big_tid, sizeof(big_tid)) == 0);
+    if (!have_big) { big_id = 0; big_tid[0] = 0; }
+    if (!title_printable(big_tid)) big_tid[0] = 0;
+    if (proc_list_get(&pl)) {
+        log_line("sysctl proc list FAILED errno=%d", errno);
+        return 0;
+    }
+    int eboot_pid = -1, eboot_count = 0;
+    int cand_pid = -1;
+    char cand_title[32] = "";
+    int nproc = 0;
+    while ((ki = proc_list_next(&pl, &cur))) {
+        nproc++;
+        char comm[32] = {0};
+        strncpy(comm, ki->ki_comm, sizeof(comm)-1);
+        app_info_t info; memset(&info, 0, sizeof(info));
+        int rc = sceKernelGetAppInfo(ki->ki_pid, &info);
+        char tid[16] = {0};
+        if (rc == 0 && title_printable(info.title_id)) {
+            strncpy(tid, info.title_id, 9); tid[9] = 0;
+        }
+        int is_eboot = !strcmp(comm, "eboot.bin");
+        if (is_eboot) { eboot_pid = ki->ki_pid; eboot_count++; }
+        if (!g_diagnosed && (is_eboot || is_bb_title(tid) ||
+            strstr(comm, ".bin") || strstr(comm, ".elf") ||
+            (have_big && big_id && info.app_id == (uint32_t)big_id))) {
+            log_line("proc pid=%d comm=\"%s\" appinfo rc=%d app_id=0x%x title=\"%s\"",
+                     (int)ki->ki_pid, comm, rc, info.app_id, tid);
+        }
+        if (cand_pid < 0) {
+            if (rc == 0 && is_bb_title(tid)) {
+                cand_pid = ki->ki_pid;
+                snprintf(cand_title, sizeof(cand_title), "%s", tid);
+            } else if (have_big && big_tid[0] && big_id && rc == 0 &&
+                       info.app_id == (uint32_t)big_id) {
+                cand_pid = ki->ki_pid;
+                snprintf(cand_title, sizeof(cand_title), "%s", big_tid);
+            } else if (have_big && big_tid[0] && tid[0] && !strcmp(tid, big_tid)) {
+                cand_pid = ki->ki_pid;
+                snprintf(cand_title, sizeof(cand_title), "%s", big_tid);
+            }
+        }
+    }
+    free(pl.buf);
+    if (!g_diagnosed) {
+        log_line("scan: %d procs, big_app=%s id=0x%x, eboot_count=%d",
+                 nproc, big_tid[0] ? big_tid : "(none)", big_id, eboot_count);
+        g_diagnosed = 1;
+    }
+    if (cand_pid < 0 && have_big && is_bb_title(big_tid) && eboot_count == 1) {
+        cand_pid = eboot_pid;
+        snprintf(cand_title, sizeof(cand_title), "%s", big_tid);
+        log_line("candidate via sole eboot.bin pid=%d (big app %s)", cand_pid, big_tid);
+    }
+    if (cand_pid < 0 && eboot_count == 1 && !big_tid[0]) {
+        /* Last resort: exactly one installed BB title at 01.09. */
+        static const char *ids[] = {"CUSA00900","CUSA00207","CUSA00208","CUSA00299",
+                                    "CUSA01363","CUSA03014","CUSA03023","CUSA03173","CUSA03179"};
+        char ver[16] = {0}; const char *match = NULL; int matches = 0;
+        for (unsigned i = 0; i < sizeof(ids)/sizeof(ids[0]); i++) {
+            if (sfo_app_ver(ids[i], ver, sizeof(ver)) == 0 && !strncmp(ver, "01.09", 5)) {
+                match = ids[i]; matches++;
+            }
+        }
+        if (matches == 1) {
+            cand_pid = eboot_pid;
+            snprintf(cand_title, sizeof(cand_title), "%s", match);
+            log_line("candidate via sole eboot.bin pid=%d + only installed BB %s 01.09",
+                     cand_pid, match);
+        }
+    }
+    if (cand_pid < 0) return 0;
+    unsigned long sz = 0;
+    unsigned long base = module_base(cand_pid, "eboot.bin", &sz, 1);
+    if (!base) {
+        log_line("candidate pid=%d title=%s but eboot.bin base not readable yet (still loading?)",
+                 cand_pid, cand_title);
+        return 0;
+    }
+    *out_pid = cand_pid; *out_base = base; *out_size = sz;
+    snprintf(title_out, title_sz, "%s", cand_title);
+    return 1;
+}
+
+
+/* ---- patch tables (from original game_patch.cpp DoPatch_Bloodborne109) ---- */
 static const bb_patch_t g_preamble[] = {
     { 0x04d99138, (const unsigned char[]){0x00,0x00,0x00,0x00}, 4 },
     { 0x04d99154, (const unsigned char[]){0x00,0x00,0x00,0x00}, 4 },
@@ -262,6 +479,106 @@ static const bb_patch_t g_no_vsync[] = {
 };
 static const unsigned g_no_vsync_count = sizeof(g_no_vsync)/sizeof(g_no_vsync[0]);
 
+
+/* ---- 1440p tables (Kyo via NeoEnabler, 2K variant only) ---- */
+#if BB_RES_MODE == 2
+static const bb_patch_t g_res1440[] = {
+    { 0x02fc0e10, (const unsigned char[]){0x48,0x83,0xc4,0x08,0xe8,0x77,0x51,0x4c,0xfe,0x85,0xc0,0x74,0x37,0x48,0x89,0xc2,0x48,0xc1,0xea,0x20,0x3d,0x00,0x00,0x87,0x00,0x77,0x07,0xb8,0x00,0x00,0x87,0x00,0xeb,0x0c,0x3d,0x00,0x00,0x40,0x02,0x73,0x05,0xb8,0x00,0x00,0x40,0x02,0x81,0xfa,0x00,0x00,0x01,0x00,0x73,0x05,0xba,0x00,0x00,0x01,0x00,0x89,0xc0,0x48,0xc1,0xe2,0x20,0x48,0x09,0xd0,0xe9,0xc9,0x51,0xb1,0xff}, 73 },
+    { 0x04d3dcd0, (const unsigned char[]){0xff,0x34,0x25,0x30,0x57,0x7e,0x05,0xeb,0x11,0xff,0x34,0x25,0x28,0x57,0x7e,0x05,0xf6,0x05,0xf5,0x01,0x00,0x00,0x04,0x75,0x01,0xc3,0x50,0x53,0x51,0x52,0x56,0x57,0x41,0x50,0x41,0x51,0x41,0x52,0x41,0x53,0x41,0x54,0x41,0x55,0x41,0x56,0x41,0x57,0x9c,0x41,0x89,0xfc,0x49,0x89,0xf5,0x49,0x89,0xd6,0x83,0x3d,0xcf,0x01,0x00,0x00,0x01,0x75,0x60,0x48,0x8b,0x44,0x24,0x78,0x48,0x89,0x05,0xc9,0x01,0x00,0x00,0x44,0x89,0x25,0xbe,0x01,0x00,0x00,0x31,0xdb,0x44,0x39,0xe3,0x73,0x27,0x83,0xfb,0x10,0x73,0x22,0x49,0x8b,0x44,0xdd,0x00,0x48,0x8d,0x0d,0xb2,0x01,0x00,0x00,0x48,0x89,0x04,0xd9,0x41,0x8b,0x04,0x9e,0x48,0x8d,0x0d,0x23,0x02,0x00,0x00,0x89,0x04,0x99,0xff,0xc3,0xeb,0xd4,0xc7,0x05,0x82,0x01,0x00,0x00,0x02,0x00,0x00,0x00,0xf3,0x90,0x83,0x3d,0x79,0x01,0x00,0x00,0x02,0x74,0xf5,0xc7,0x05,0x6d,0x01,0x00,0x00,0x00,0x00,0x00,0x00,0x41,0x81,0xfc,0x00,0x04,0x00,0x00,0x0f,0x87,0x3e,0x01,0x00,0x00,0x31,0xdb,0x44,0x39,0xe3,0x0f,0x83,0x33,0x01,0x00,0x00,0x4d,0x8b,0x44,0xdd,0x00,0x45,0x8b,0x0c,0x9e,0x41,0xc1,0xe9,0x02,0x4d,0x85,0xc0,0x0f,0x84,0x16,0x01,0x00,0x00,0x31,0xc9,0x44,0x39,0xc9,0x0f,0x83,0x0b,0x01,0x00,0x00,0x41,0x8b,0x04,0x88,0x89,0xc2,0xc1,0xea,0x1e,0x83,0xfa,0x02,0x75,0x04,0xff,0xc1,0xeb,0xe5,0x83,0xfa,0x03,0x0f,0x85,0xf0,0x00,0x00,0x00,0x41,0x89,0xc2,0x41,0xc1,0xea,0x10,0x41,0x81,0xe2,0xff,0x3f,0x00,0x00,0x41,0x83,0xc2,0x02,0x42,0x8d,0x14,0x11,0x44,0x39,0xca,0x0f,0x87,0xd1,0x00,0x00,0x00,0x41,0x89,0xc3,0x41,0xc1,0xeb,0x08,0x41,0x81,0xe3,0xff,0x00,0x00,0x00,0x41,0x83,0xfb,0x69,0x0f,0x85,0xb1,0x00,0x00,0x00,0x41,0x8b,0x7c,0x88,0x04,0x81,0xe7,0xff,0xff,0x00,0x00,0x44,0x8d,0x59,0x02,0x44,0x8d,0x79,0x02,0x41,0x39,0xd3,0x0f,0x83,0x95,0x00,0x00,0x00,0x83,0xff,0x10,0x75,0x13,0xf6,0x05,0xb6,0x00,0x00,0x00,0x01,0x74,0x7d,0x43,0x81,0x24,0x98,0xff,0xff,0xff,0xdf,0xeb,0x73,0x81,0xff,0xaf,0x02,0x00,0x00,0x75,0x10,0xf6,0x05,0x9b,0x00,0x00,0x00,0x10,0x74,0x62,0x43,0x83,0x0c,0x98,0x01,0xeb,0x5b,0x89,0xf8,0x2d,0x18,0x03,0x00,0x00,0x83,0xf8,0x78,0x73,0x4f,0x83,0xf8,0x0f,0x72,0x05,0x83,0xe8,0x0f,0xeb,0xf6,0x83,0xf8,0x04,0x75,0x13,0xf6,0x05,0x70,0x00,0x00,0x00,0x02,0x74,0x37,0x43,0x81,0x24,0x98,0xff,0xdf,0xff,0xff,0xeb,0x2d,0x83,0xf8,0x05,0x75,0x28,0xf6,0x05,0x58,0x00,0x00,0x00,0x08,0x74,0x1f,0x45,0x39,0xfb,0x74,0x1a,0x43,0x8b,0x04,0x98,0x83,0xe0,0x1f,0x83,0xf8,0x0a,0x74,0x05,0x83,0xf8,0x0c,0x75,0x09,0x43,0x81,0x4c,0x98,0xfc,0x00,0x00,0x00,0x80,0xff,0xc7,0x41,0xff,0xc3,0xe9,0x62,0xff,0xff,0xff,0x44,0x01,0xd1,0xe9,0xec,0xfe,0xff,0xff,0xff,0xc3,0xe9,0xc4,0xfe,0xff,0xff,0x0f,0xae,0xf8,0x9d,0x41,0x5f,0x41,0x5e,0x41,0x5d,0x41,0x5c,0x41,0x5b,0x41,0x5a,0x41,0x59,0x41,0x58,0x5f,0x5e,0x5a,0x59,0x5b,0x58,0xc3,0x0f,0x1f,0x00,0x0c,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00}, 736 },
+    { 0x00e73a60, (const unsigned char[]){0x31,0xc0,0xc3}, 3 },
+    { 0x00e73aa0, (const unsigned char[]){0x31,0xc0,0xc3}, 3 },
+    { 0x00fc96ed, (const unsigned char[]){0xeb,0x13}, 2 },
+    { 0x00fc96fd, (const unsigned char[]){0x90,0x90,0x90,0x90,0x90}, 5 },
+    { 0x00fe93d1, (const unsigned char[]){0x90,0x90,0x90,0x90,0x90}, 5 },
+    { 0x00ff2952, (const unsigned char[]){0x90,0x90,0x90,0x90,0x90}, 5 },
+    { 0x00ff2975, (const unsigned char[]){0x90,0x90,0x90,0x90,0x90}, 5 },
+    { 0x00ff35c2, (const unsigned char[]){0x90,0x90,0x90,0x90,0x90}, 5 },
+    { 0x00ff35e9, (const unsigned char[]){0x90,0x90,0x90,0x90,0x90}, 5 },
+    { 0x00ff37a2, (const unsigned char[]){0x90,0x90,0x90,0x90,0x90}, 5 },
+    { 0x00ff37c9, (const unsigned char[]){0x90,0x90,0x90,0x90,0x90}, 5 },
+    { 0x019e83af, (const unsigned char[]){0xb8,0x80,0x07,0x00}, 4 },
+    { 0x019e83b3, (const unsigned char[]){0x00,0x0f,0x1f,0x40}, 4 },
+    { 0x01a44357, (const unsigned char[]){0xb8,0x80,0x07,0x00}, 4 },
+    { 0x01a4435b, (const unsigned char[]){0x00,0x0f,0x1f,0x40}, 4 },
+    { 0x01a44365, (const unsigned char[]){0xb8,0x38,0x04,0x00}, 4 },
+    { 0x01a44369, (const unsigned char[]){0x00,0x0f,0x1f,0x40}, 4 },
+    { 0x01a44c55, (const unsigned char[]){0xb8,0x80,0x07,0x00}, 4 },
+    { 0x01a44c59, (const unsigned char[]){0x00,0x0f,0x1f,0x40}, 4 },
+    { 0x01a44c63, (const unsigned char[]){0xb8,0x38,0x04,0x00}, 4 },
+    { 0x01a44c67, (const unsigned char[]){0x00,0x0f,0x1f,0x40}, 4 },
+    { 0x01a452c7, (const unsigned char[]){0xb8,0x80,0x07,0x00}, 4 },
+    { 0x01a452cb, (const unsigned char[]){0x00,0x0f,0x1f,0x40}, 4 },
+    { 0x01a452d5, (const unsigned char[]){0xb8,0x38,0x04,0x00}, 4 },
+    { 0x01a452d9, (const unsigned char[]){0x00,0x0f,0x1f,0x40}, 4 },
+    { 0x01ffd491, (const unsigned char[]){0xb8,0x80,0x07,0x00}, 4 },
+    { 0x01ffd495, (const unsigned char[]){0x00,0x0f,0x1f,0x40}, 4 },
+    { 0x01ffd4d1, (const unsigned char[]){0xb8,0x38,0x04,0x00}, 4 },
+    { 0x01ffd4d5, (const unsigned char[]){0x00,0x0f,0x1f,0x40}, 4 },
+    { 0x0212c674, (const unsigned char[]){0xbe,0x80,0x07,0x00}, 4 },
+    { 0x0212c678, (const unsigned char[]){0x00,0x0f,0x1f,0x40}, 4 },
+    { 0x0212c67c, (const unsigned char[]){0x00}, 1 },
+    { 0x0212c6a4, (const unsigned char[]){0xbe,0x38,0x04,0x00}, 4 },
+    { 0x0212c6a8, (const unsigned char[]){0x00,0x0f,0x1f,0x40}, 4 },
+    { 0x0212c6ac, (const unsigned char[]){0x00}, 1 },
+    { 0x02196a6b, (const unsigned char[]){0xb8,0x00,0x0a,0x00}, 4 },
+    { 0x02196a6f, (const unsigned char[]){0x00,0x0f,0x1f,0x40}, 4 },
+    { 0x02196a7a, (const unsigned char[]){0xb8,0xa0,0x05,0x00}, 4 },
+    { 0x02196a7e, (const unsigned char[]){0x00,0x0f,0x1f,0x40}, 4 },
+    { 0x02358554, (const unsigned char[]){0xb8,0x00,0x0a,0x00}, 4 },
+    { 0x02358558, (const unsigned char[]){0x00,0x0f,0x1f,0x40}, 4 },
+    { 0x0235855d, (const unsigned char[]){0xb9,0xa0,0x05,0x00}, 4 },
+    { 0x02358561, (const unsigned char[]){0x00,0x0f,0x1f,0x40}, 4 },
+    { 0x02358565, (const unsigned char[]){0x00}, 1 },
+    { 0x0241848f, (const unsigned char[]){0xb8,0x80,0x07,0x00}, 4 },
+    { 0x02418493, (const unsigned char[]){0x00,0x0f,0x1f,0x40}, 4 },
+    { 0x02418498, (const unsigned char[]){0xb9,0x38,0x04,0x00}, 4 },
+    { 0x0241849c, (const unsigned char[]){0x00,0x0f,0x1f,0x40}, 4 },
+    { 0x024184a0, (const unsigned char[]){0x00}, 1 },
+    { 0x02438bb9, (const unsigned char[]){0xb8,0x80,0x07,0x00}, 4 },
+    { 0x02438bbd, (const unsigned char[]){0x00,0x0f,0x1f,0x40}, 4 },
+    { 0x02438bc7, (const unsigned char[]){0xb8,0x38,0x04,0x00}, 4 },
+    { 0x02438bcb, (const unsigned char[]){0x00,0x0f,0x1f,0x40}, 4 },
+    { 0x02438f59, (const unsigned char[]){0xb8,0x80,0x07,0x00}, 4 },
+    { 0x02438f5d, (const unsigned char[]){0x00,0x0f,0x1f,0x40}, 4 },
+    { 0x02438f67, (const unsigned char[]){0xb8,0x38,0x04,0x00}, 4 },
+    { 0x02438f6b, (const unsigned char[]){0x00,0x0f,0x1f,0x40}, 4 },
+    { 0x024b56d2, (const unsigned char[]){0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90,0x90}, 11 },
+    { 0x02594aa6, (const unsigned char[]){0x41,0x8d,0x4d,0xff,0x83,0xf9,0x7f,0x77,0x18,0xc7,0x84,0x24,0xa0,0x00,0x00,0x00,0x00,0x0a,0x00,0x00,0xc7,0x84,0x24,0xa4,0x00,0x00,0x00,0xa0,0x05,0x00,0x00,0xeb,0x1e,0x41,0x8b,0x8c,0xc4,0x80,0x01,0x00,0x00,0x89,0x8c,0x24,0xa0,0x00,0x00,0x00,0x41,0x8b,0x8c,0xc4,0x84,0x01,0x00,0x00,0x89,0x8c,0x24,0xa4,0x00,0x00,0x00,0x4d,0x8d,0xb4,0xc4,0x84,0x01,0x00,0x00,0xc6,0x84,0x24,0xb0,0x00,0x00,0x00,0x57,0xc7,0x84,0x24,0xa8,0x00,0x00,0x00,0x3c,0x00,0x00,0x00,0xc6,0x84,0x24,0xac,0x00,0x00,0x00,0x01,0x49,0x8b,0x8c,0xc4,0x88,0x01,0x00,0x00,0x48,0x89,0x8c,0x24,0xbc,0x00,0x00,0x00,0xc6,0x84,0x24,0xc4,0x00,0x00,0x00,0x03,0xc6,0x84,0x24,0xc8,0x00,0x00,0x00,0x03,0x90}, 131 },
+    { 0x026c3de4, (const unsigned char[]){0xb8,0xa0,0x00,0x00,0x00}, 5 },
+    { 0x026c3df0, (const unsigned char[]){0xb8,0x5a,0x00,0x00,0x00,0x90}, 6 },
+    { 0x026c45ba, (const unsigned char[]){0x48,0xb8,0xa0,0x00,0x00,0x00,0x5a,0x00,0x00,0x00,0x48,0x89,0x84,0x24,0x00,0x02,0x00,0x00,0x90,0x90,0x90}, 21 },
+    { 0x04b36dd8, (const unsigned char[]){0x00,0x00,0xf0,0xae,0x00,0x00,0x00,0x00}, 8 },
+    { 0x055289f8, (const unsigned char[]){0x00,0x0a,0x00,0x00}, 4 },
+    { 0x055289fc, (const unsigned char[]){0xa0,0x05,0x00,0x00}, 4 },
+};
+static const unsigned g_res1440_count = sizeof(g_res1440)/sizeof(g_res1440[0]);
+#endif
+#if BB_RES_MODE == 2
+static const unsigned char g_mask0_pat[] = {0x8b,0x95,0x7c,0xfe,0xff,0xff,0x44,0x8b,0x85,0x78,0xfe,0xff,0xff,0x45,0x89,0xf9,0xe8,0x6e,0xff,0x9a,0xfe,0xb9,0x05,0x00,0x00,0x00,0x85,0xc0,0x0f,0x84,0x97,0x03,0x00,0x00,0x44,0x88,0xa5};
+static const unsigned char g_mask0_wild[] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0};
+static const unsigned char g_mask0_val[] = {0xe8,0xee,0xad,0x4e,0x00};
+static const unsigned char g_mask1_pat[] = {0x24,0x54,0x48,0xc1,0xe1,0x20,0x48,0x09,0xc1,0x48,0x8b,0x45,0x28,0x48,0x89,0x08,0x41,0x80,0x4f,0x03,0x20,0x41,0x80,0x67,0x28,0xfe,0x8b,0x00,0x89,0x44,0x24,0x40,0x48,0xc7,0x84,0x24,0x58};
+static const unsigned char g_mask1_wild[] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0};
+static const unsigned char g_mask1_val[] = {0x41,0x80,0x4f,0x03,0x00};
+static const unsigned char g_mask2_pat[] = {0xff,0x25,0x42,0x51,0x82,0x02,0x68,0x12,0x02,0x00,0x00,0xe9,0xc0,0xde,0xff,0xff,0xff,0x25,0x3a,0x51,0x82,0x02,0x68,0x13,0x02,0x00,0x00,0xe9,0xb0,0xde,0xff,0xff,0xff,0x25,0x32,0x51,0x82,0x02,0x68,0x14,0x02,0x00,0x00,0xe9,0xa0,0xde,0xff,0xff,0xff,0x25,0x2a,0x51,0x82,0x02};
+static const unsigned char g_mask2_wild[] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0};
+static const unsigned char g_mask2_val[] = {0xe9,0xec,0xd6,0xd7,0x01,0x90,0x68,0x13,0x02,0x00,0x00,0xe9,0xb0,0xde,0xff,0xff,0xe9,0xd3,0xd6,0xd7,0x01,0x90};
+static const unsigned char g_mask3_pat[] = {0x00,0x09,0xc8,0x41,0x89,0x46,0x20,0xb8,0xff,0xdf,0xf7,0xff,0x41,0x23,0x46,0x10,0x0d,0x00,0x20,0x00,0x00,0x41,0x89,0x46,0x10,0x8b,0x5c,0x24,0x18,0x48,0x83,0x7d,0x28,0x00,0x0f,0x84,0xf9};
+static const unsigned char g_mask3_wild[] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0};
+static const unsigned char g_mask3_val[] = {0x0d,0x00,0x00,0x00,0x00};
+static const unsigned char g_mask4_pat[] = {0x00,0x00,0x00,0x00,0xb8,0xff,0xdf,0xff,0xff,0x23,0x47,0x10,0x40,0x0f,0xb6,0xce,0xc1,0xe1,0x0d,0x09,0xc1,0x89,0x4f,0x10,0xc3,0x66,0x66,0x2e,0x0f,0x1f,0x84,0x00,0x00,0x00,0x00};
+static const unsigned char g_mask4_wild[] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0};
+static const unsigned char g_mask4_val[] = {0x83,0xe1,0x00};
+static const bb_mask_t g_res_masks[] = {
+    { g_mask0_pat, g_mask0_wild, 37, g_mask0_val, 5, 16 },
+    { g_mask1_pat, g_mask1_wild, 37, g_mask1_val, 5, 16 },
+    { g_mask2_pat, g_mask2_wild, 54, g_mask2_val, 22, 16 },
+    { g_mask3_pat, g_mask3_wild, 37, g_mask3_val, 5, 16 },
+    { g_mask4_pat, g_mask4_wild, 35, g_mask4_val, 3, 16 },
+};
+static const unsigned g_res_masks_count = sizeof(g_res_masks)/sizeof(g_res_masks[0]);
+#endif
+
 static int apply_table(int pid, unsigned long text_base, const bb_patch_t *t, unsigned n, const char *name) {
     int ok = 0, fail = 0;
     for (unsigned i = 0; i < n; i++) {
@@ -272,127 +589,134 @@ static int apply_table(int pid, unsigned long text_base, const bb_patch_t *t, un
     log_line("%s: %d ok, %d failed", name, ok, fail);
     return fail;
 }
-static int starts_with(const char *s, const char *pre) { return s && pre && strncmp(s, pre, strlen(pre)) == 0; }
 
-/* Minimal param.sfo APP_VER reader (values are NUL-terminated strings). */
-static int sfo_app_ver(const char *title_id, char *out, size_t outsz) {
-    char path[512];
-    snprintf(path, sizeof(path), "/system_data/priv/appmeta/%s/param.sfo", title_id);
-    int fd = open(path, O_RDONLY);
-    if (fd < 0) return -1;
-    struct stat st; if (fstat(fd, &st) < 0 || st.st_size < 0x200 || st.st_size > 1024*1024) { close(fd); return -1; }
-    unsigned char *buf = malloc(st.st_size);
-    if (!buf) { close(fd); return -1; }
-    ssize_t got = read(fd, buf, st.st_size); close(fd);
-    if (got < 0x200) { free(buf); return -1; }
-    unsigned int hdr = *(unsigned int*)(buf+0x08);
-    unsigned int count = *(unsigned int*)(buf+0x0c);
-    unsigned int data_off = *(unsigned int*)(buf+0x18);
-    if (hdr != 0x46535f28u) { free(buf); return -1; }
-    for (unsigned i = 0; i < count; i++) {
-        unsigned char *e = buf + 0x20 + i*16;
-        unsigned short krel = *(unsigned short*)(e+0x04);
-        unsigned int vlen = *(unsigned int*)(e+0x0c);
-        unsigned int rel = *(unsigned int*)(e+0x10) + data_off;
-        const char *key = (const char*)(buf + hdr + krel);
-        if (rel + vlen > (unsigned)st.st_size) continue;
-        if (!strncmp(key, "APP_VER", 8)) {
-            size_t c = vlen < outsz-1 ? vlen : outsz-1;
-            memcpy(out, buf+rel, c); out[c]=0; free(buf); return 0;
+/* Single-pattern scan over the module image (fps60 patcher_scan style). */
+static int scan_pattern(int pid, unsigned long base, unsigned long limit,
+                        const unsigned char *pat, const unsigned char *wild,
+                        unsigned long plen, unsigned long *found) {
+    const unsigned long CHUNK = 1024*1024;
+    unsigned char *buf = malloc(CHUNK + plen);
+    if (!buf) return -1;
+    unsigned long keep = 0, pos = 0, want = CHUNK;
+    int rc = -1;
+    while (pos < limit) {
+        unsigned long got = want;
+        if (got > limit - pos) got = limit - pos;
+        if (kernel_proc_copyout(pid, base + pos, buf + keep, got) != 0) {
+            if (want > 4096) { want /= 2; continue; }
+            break;
         }
+        unsigned long avail = keep + got;
+        if (avail >= plen) {
+            for (unsigned long j = 0; j + plen <= avail; j++) {
+                int ok = 1;
+                for (unsigned long i = 0; i < plen; i++)
+                    if (!wild[i] && buf[j+i] != pat[i]) { ok = 0; break; }
+                if (ok) { *found = base + pos - keep + j; rc = 0; break; }
+            }
+            if (rc == 0) break;
+        }
+        pos += got;
+        keep = (plen - 1 < avail) ? plen - 1 : avail;
+        memmove(buf, buf + avail - keep, keep);
     }
-    free(buf); return -1;
+    free(buf);
+    return rc;
 }
-static int is_bb_title(const char *tid) {
-    static const char *ids[] = {"CUSA00900","CUSA00207","CUSA01363","CUSA03173","CUSA03023","CUSA00208"};
-    for (unsigned i=0;i<sizeof(ids)/sizeof(ids[0]);i++) if (starts_with(tid, ids[i])) return 1;
-    return 0;
+
+#if BB_RES_MODE == 2
+static int apply_masks(int pid, unsigned long text_base, unsigned long mod_size) {
+    unsigned long limit = mod_size ? mod_size : (512ul*1024*1024);
+    int fail = 0;
+    for (unsigned i = 0; i < g_res_masks_count; i++) {
+        unsigned long found = 0;
+        if (scan_pattern(pid, text_base, limit, g_res_masks[i].pat, g_res_masks[i].wild,
+                         g_res_masks[i].plen, &found) != 0) {
+            log_line("res1440 mask %u: pattern NOT FOUND (skipped)", i);
+            fail++;
+            continue;
+        }
+        unsigned long addr = found + (unsigned long)g_res_masks[i].off;
+        int r = kernel_proc_copyin(pid, g_res_masks[i].val, addr, g_res_masks[i].vlen);
+        log_line("res1440 mask %u: found @0x%lx (+0x%lx) write=%d", i, found,
+                 found - text_base, r);
+        if (r) fail++;
+    }
+    return fail;
 }
+#endif
+
 int main(void) {
-    notify("Bloodborne unlock payload started");
+    notify("Bloodborne unlock v2 started");
     logf = fopen("/data/bb-unlock.log", "a");
-    log_line("bb-unlock starting pid=%d res_mode=%d (%dx%d)", (int)getpid(), BB_RES_MODE, BB_RES_W, BB_RES_H);
-    int mypid = (int)getpid();
-    int target = -1; unsigned long text_base = 0; char eboot_path[1024] = {0};
-    static int pids[4096];
-    for (int waited = 0; waited < 180 && target < 0; waited += 3) {
-        int n = list_pids(pids, 4096);
-        if (n <= 0) { log_line("process list n=%d errno=%d", n, errno); }
-        else {
-            for (int i = 0; i < n; i++) {
-                int pid = pids[i];
-                if (pid <= 0 || pid == mypid) continue;
-                unsigned int h = 0;
-                if (kernel_dynlib_handle(pid, "eboot.bin", &h) != 0) continue;
-                char path[1024] = {0};
-                if (kernel_dynlib_path(pid, h, path, sizeof(path)) != 0) continue;
-                if (!strstr(path, "eboot.bin")) continue;
-                unsigned long base = kernel_dynlib_mapbase_addr(pid, h);
-                if (!base) continue;
-                log_line("candidate pid=%d handle=%u base=0x%lx path=%s", pid, h, base, path);
-                target = pid; text_base = base;
-                strncpy(eboot_path, path, sizeof(eboot_path)-1);
-                break;
-            }
+    log_line("bb-unlock v2 starting pid=%d res_mode=%d (%dx%d)", (int)getpid(), BB_RES_MODE, BB_RES_W, BB_RES_H);
+    int target = -1;
+    unsigned long text_base = 0, mod_size = 0;
+    char title[32] = {0};
+    for (int waited = 0; waited < 180 && target < 0; waited += 2) {
+        if (find_target(&target, &text_base, &mod_size, title, sizeof(title))) break;
+        target = -1;
+        if (waited == 0) {
+            log_line("Bloodborne not running yet — waiting (launch the game now)");
+            notify("BB unlock v2: waiting... launch Bloodborne now");
         }
-        if (target < 0) {
-            if (waited == 0) { log_line("Bloodborne not running yet — waiting (launch the game now)"); notify("BB unlock: waiting... launch Bloodborne now"); }
-            sleep(3);
-        }
+        sleep(2);
     }
-    if (target < 0) { log_line("TIMEOUT: no eboot.bin process found"); notify("BB unlock: game not found — launch Bloodborne, then resend"); if (logf) fclose(logf); return 1; }
-    log_line("target pid=%d text_base=0x%lx eboot=%s", target, text_base, eboot_path);
-    /* Title/version gate: extract CUSAxxxxx from .../<CUSAxxxxx>/... if present. */
-    char app_ver[16] = {0}; int ver_ok = -1;
-    const char *slash = strrchr(eboot_path, '/');
-    (void)slash;
-    /* Try common title ids from path segments, else probe the known BB ids. */
+    if (target < 0) {
+        log_line("TIMEOUT: no Bloodborne process found in 180s (see scan lines above)");
+        notify("BB unlock v2: game not found — send /data/bb-unlock.log");
+        if (logf) fclose(logf);
+        return 1;
+    }
+    log_line("target pid=%d title=%s text_base=0x%lx mod_size=0x%lx", target, title, text_base, mod_size);
+    /* Sanity: first bytes at module base should look like an ELF header. */
     {
-        char copy[1024]; strncpy(copy, eboot_path, sizeof(copy)-1); copy[sizeof(copy)-1]=0;
-        char *save=NULL; char *tok=strtok_r(copy, "/", &save);
-        while (tok) {
-            if (starts_with(tok, "CUSA") && strlen(tok)==9) {
-                if (is_bb_title(tok)) { ver_ok = sfo_app_ver(tok, app_ver, sizeof(app_ver)); log_line("title=%s APP_VER=%s (sfo rc=%d)", tok, ver_ok==0?app_ver:"?", ver_ok); }
-                break;
-            }
-            tok = strtok_r(NULL, "/", &save);
-        }
-        if (ver_ok != 0) {
-            static const char *ids[] = {"CUSA00900","CUSA00207","CUSA01363","CUSA03173","CUSA03023","CUSA00208"};
-            for (unsigned i=0;i<sizeof(ids)/sizeof(ids[0]);i++) {
-                if (sfo_app_ver(ids[i], app_ver, sizeof(app_ver))==0) { log_line("sfo probe %s APP_VER=%s", ids[i], app_ver); ver_ok=0; break; }
-            }
+        unsigned char hdr[16] = {0};
+        if (kernel_proc_copyout(target, text_base, hdr, sizeof(hdr)) == 0) {
+            log_line("eboot first16: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x",
+                     hdr[0],hdr[1],hdr[2],hdr[3],hdr[4],hdr[5],hdr[6],hdr[7],
+                     hdr[8],hdr[9],hdr[10],hdr[11],hdr[12],hdr[13],hdr[14],hdr[15]);
+        } else {
+            log_line("WARNING: cannot read module base (errno=%d) — continuing anyway", errno);
         }
     }
-    if (ver_ok==0 && !starts_with(app_ver, "01.09")) {
-        log_line("REFUSING: APP_VER=%s is not 01.09 (offsets are for 1.09 only)", app_ver);
-        notify("BB unlock: wrong game version (need 1.09) — not patched");
-        if (logf) fclose(logf); return 1;
+    /* Version gate via param.sfo APP_VER. */
+    {
+        char app_ver[16] = {0};
+        int rc = title[0] ? sfo_app_ver(title, app_ver, sizeof(app_ver)) : -1;
+        log_line("sfo %s APP_VER=%s rc=%d", title, rc == 0 ? app_ver : "?", rc);
+        if (rc == 0 && strncmp(app_ver, "01.09", 5)) {
+            log_line("REFUSING: APP_VER=%s is not 01.09 (offsets are for 1.09 only)", app_ver);
+            notify("BB unlock v2: wrong game version (need 1.09) — not patched");
+            if (logf) fclose(logf);
+            return 1;
+        }
+        if (rc != 0)
+            log_line("WARNING: could not verify APP_VER via SFO — patching on title match");
     }
-    if (ver_ok!=0) log_line("WARNING: could not verify APP_VER via SFO — patching on eboot.bin path match only");
-    kick_process(target, 1);
-    usleep(2000);
     int fails = 0;
     fails += apply_table(target, text_base, g_preamble, g_preamble_count, "preamble(skip logos+DLC)");
     fails += apply_table(target, text_base, g_fps_unlock, g_fps_unlock_count, "fps-unlock(Lance table)");
     fails += apply_table(target, text_base, g_motion_blur_off, g_motion_blur_off_count, "motion-blur-off");
     fails += apply_table(target, text_base, g_chromatic_off, g_chromatic_off_count, "chromatic-off");
     fails += apply_table(target, text_base, g_no_vsync, g_no_vsync_count, "no-vsync");
-#if BB_RES_MODE != 0
+#if BB_RES_MODE == 2
+    fails += apply_table(target, text_base, g_res1440, g_res1440_count, "res1440(Kyo bytes)");
+    fails += apply_masks(target, text_base, mod_size);
+#elif BB_RES_MODE == 3
     {
-        unsigned int w = BB_RES_W, h = BB_RES_H;
+        unsigned int w = 1920, h = 1080;
         unsigned long a1 = text_base + (0x055289f8ULL - BB_NO_ASLR_BASE);
         unsigned long a2 = text_base + (0x055289fcULL - BB_NO_ASLR_BASE);
         int r1 = kernel_proc_copyin(target, &w, a1, 4);
         int r2 = kernel_proc_copyin(target, &h, a2, 4);
-        log_line("resolution %ux%u: w=%d h=%d", w, h, r1, r2);
-        if (r1||r2) fails++;
+        log_line("resolution 1920x1080 (two words): w=%d h=%d", r1, r2);
+        if (r1 || r2) fails++;
     }
 #endif
-    kick_process(target, 0);
     log_line("done fails=%d", fails);
-    if (fails==0) notify("Bloodborne: FPS unlocked + patches applied");
-    else notify("Bloodborne: patched with errors — check /data/bb-unlock.log");
+    if (fails == 0) notify("Bloodborne: FPS unlocked + patches applied (v2)");
+    else notify("Bloodborne v2: patched with errors — check /data/bb-unlock.log");
     if (logf) fclose(logf);
     return fails ? 1 : 0;
 }

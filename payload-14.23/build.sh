@@ -7,7 +7,9 @@
 # at a non-zero address (main at 0). The proven BrowserPS5 boot.elf has
 # _start at 0x0 with entry==0x0. So we compile to .o and link manually
 # with crt1.o FIRST (same libs prospero-clang would add: -lc -lkernel_web
-# -lSceLibcInternal -lSceNet). Verified locally against boot.c rebuild.
+# -lSceLibcInternal -lSceNet) plus -lSceSystemService for the v2
+# foreground-app detection (sceSystemServiceGetAppIdOfRunningBigApp).
+# Verified locally against boot.c rebuild.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 out="${1:-$here/../dist}"
@@ -28,7 +30,7 @@ build_one() {
   "$sdk/bin/prospero-lld" --sysroot="$sdk" -o "$out/$name" \
     -L"$sdk/target/lib" -L"$sdk/target/user/homebrew/lib" \
     "$sdk/target/lib/crt1.o" "$tmp/$name.o" \
-    -lc -lkernel_web -lSceLibcInternal -lSceNet
+    -lc -lkernel_web -lSceLibcInternal -lSceNet -lSceSystemService
   if [ -x "$sdk/bin/prospero-strip" ]; then "$sdk/bin/prospero-strip" "$out/$name" || true; fi
   entry="$(python3 -c "
 import struct,sys
@@ -42,7 +44,7 @@ print(hex(struct.unpack_from('<Q',d,24)[0]))
 }
 # Native resolution (FPS unlocked, no res change)
 build_one bb_unlock.elf -DBB_RES_MODE=0
-# 2K / QHD 2560x1440 (same two res words as old 720p patch, experimental)
+# 2K / QHD 2560x1440 (v2: Kyo full 1440p patch from NeoEnabler XML)
 build_one bb_unlock_2k.elf -DBB_RES_MODE=2 -DBB_RES_W=2560 -DBB_RES_H=1440
 # 1080p 1920x1080 (bonus, same mechanism)
 build_one bb_unlock_1080p.elf -DBB_RES_MODE=3 -DBB_RES_W=1920 -DBB_RES_H=1080

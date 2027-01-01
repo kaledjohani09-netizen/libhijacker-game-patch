@@ -11,7 +11,7 @@ and `daemon.elf` exceeds the 14.23 elfldr ~130–147 KB transfer limit).
 | File | FPS | Resolution |
 |---|---|---|
 | `bb_unlock.elf` | unlocked (no 60 cap) + no-vsync | native (untouched) |
-| `bb_unlock_2k.elf` | unlocked + no-vsync | 2560×1440 (experimental) |
+| `bb_unlock_2k.elf` | unlocked + no-vsync | 2560×1440 (Kyo full patch, v2) |
 | `bb_unlock_1080p.elf` | unlocked + no-vsync | 1920×1080 |
 
 All three also: skip logos, DLC-save unlock, motion-blur off,
@@ -21,11 +21,40 @@ No-Vsync writes — frames follow the display (60 Hz → 60, 120 Hz → up
 to 120). There is deliberately **no** 120 Hz video-mode shellcode and
 **no** pad-button input.
 
+## v2 (fixes the "game not found" field failure)
+
+The v1 test on a real 14.23 console showed the payload starting but
+never finding the game while Bloodborne was running (29.95 fps on
+screen). v1 listed PIDs with raw `mdbg PROCESS_LIST` (no authid raise)
+and called `kernel_dynlib_handle()` for every PID, skipping failures
+silently. v2 uses the detection proven by modern payloads
+(`eladharels/ps5-60fps` + the sdk-nxg `list_processes` sample):
+`sysctl KERN_PROC` for pid + process name (`eboot.bin`),
+`sceKernelGetAppInfo()` for the title id, the SystemService
+foreground big-app title as fallback, and the sole `eboot.bin`
+process as last resort. Writes go straight through
+`kernel_proc_copyin` (no suspend kick, like fps60). The log now
+records the foreground app, every `eboot.bin` process, all modules
+of the candidate, and the first 16 bytes at the module base — if
+detection still fails, the log says exactly why.
+
+The 2K variant no longer writes only the two resolution words. It
+applies Kyo's full 1440p patch (67 fixed writes + 5 pattern-masked
+writes found by scanning the module) as shipped in
+`gasb07/NeoEnabler` (`xml/Bloodborne_CUSA00900.xml`, "1440p (PS4 Pro
+mode)" entry, AppVer 01.09, titles incl. CUSA00900/CUSA03173). That
+patch was written for PS4-Pro presentation; on PS5 back-compat the
+first run is the test — the log shows each mask found/not-found.
+The `param.sfo` APP_VER reader was also fixed to the real SFO
+layout (magic `0x46535000`).
+
 Requirements: Bloodborne **APP_VER 01.09**, title IDs
-`CUSA00900 / CUSA00207 / CUSA01363 / CUSA03173 / CUSA03023 / CUSA00208`
-(the exact list the old daemon used). The payload verifies APP_VER via
-`param.sfo` when readable and refuses other versions; if the SFO cannot
-be read it logs a warning and patches on the `eboot.bin` match alone.
+`CUSA00900 / CUSA00207 / CUSA00208 / CUSA00299 / CUSA01363 /
+CUSA03014 / CUSA03023 / CUSA03173 / CUSA03179`
+(old daemon list + NeoEnabler XML list). The payload verifies
+APP_VER via `param.sfo` when readable and refuses other versions;
+if the SFO cannot be read it logs a warning and patches on the
+title match alone.
 
 ## How to use on 14.23
 
@@ -40,9 +69,9 @@ be read it logs a warning and patches on the `eboot.bin` match alone.
    "launch Bloodborne now"). Or launch the game first, then send —
    either order works. Do not send while the game is mid-load if you
    can avoid it; title screen is ideal.
-4. Notifications report progress. Full log: `/data/bb-unlock.log`.
-   `FAIL` / `write FAILED` lines show the exact address + errno.
-   Resume is issued even on partial failure.
+4. Notifications report progress. Full log: `/data/bb-unlock.log`
+   (appended each run — check the last `bb-unlock v2 starting` block).
+   `write FAILED` lines show the exact address + errno.
 
 ## Build (GitHub only, like BrowserPS5)
 
@@ -55,11 +84,11 @@ Local build (optional): `PS5_PAYLOAD_SDK=<sdk-nxg install> bash payload-14.23/bu
 
 ## Known limits / honesty notes
 
-- **Not tested on a real 14.23 console yet** — first run is the test.
-  Send the log (`/data/bb-unlock.log`) back if it fails.
-- 2K/1080p reuse the old daemon's two resolution words
-  (`0x055289f8/fc`, originally 1280×720). 2560×1440 is experimental:
-  the game/Pro scaler may clamp or fall back. Try native first.
+- v1 **was** tested on a real 14.23 console: payload ran, detection
+  failed, nothing was patched (game stayed at 29.95 fps). v2 fixes
+  detection and has **not** been run on hardware yet — first v2 run
+  is the test. Send the log (`/data/bb-unlock.log`) back if it fails.
+- The 1440p patch expects PS4-Pro presentation semantics. If the
+  image looks wrong or the game misbehaves, use `bb_unlock.elf`
+  (native) and send the log.
 - Offsets are 1.09-only (`NO_ASLR base 0x400000`). Wrong version = refused.
-- Process suspend uses the old daemon's mdbg kick (`ARG2_CMD`, cmd=16).
-  If the game stays suspended after a crash, reboot — do not resend blindly.
