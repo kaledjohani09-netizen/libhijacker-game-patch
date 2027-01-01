@@ -1,6 +1,6 @@
 
 /*
- * Bloodborne 1.09 — FPS-unlock payload for PS5 FW 14.23. Version 4.
+ * Bloodborne 1.09 — FPS-unlock payload for PS5 FW 14.23. Version 5.
  * Built with the MODERN sdk-nxg (prospero-clang), same family as
  * NexHEN/elfldr-nxg and this user's BrowserPS5 boot.elf. sdk-nxg ships
  * 14.xx kernel offsets, so 14.23 works here even though fps60 /
@@ -107,7 +107,7 @@ static int title_printable(const char *t) {
 }
 
 /* ---- param.sfo APP_VER (real layout: magic 0x46535000; u32 key_off @8,
- *      u32 data_off @12, u32 count @16; 16-byte index entries @0x20:
+ *      u32 data_off @12, u32 count @16; 16-byte index entries @0x14:
  *      u16 key_rel, u16 fmt, u32 len, u32 maxlen, u32 data_rel) ---- */
 static int sfo_app_ver(const char *title_id, char *out, size_t outsz) {
     char path[512];
@@ -136,7 +136,7 @@ static int sfo_app_ver(const char *title_id, char *out, size_t outsz) {
     unsigned int count   = *(unsigned int*)(buf+0x10);
     if (magic != 0x46535000u || count > 512) { free(buf); return -1; }
     for (unsigned i = 0; i < count; i++) {
-        unsigned char *e = buf + 0x20 + i*16;
+        unsigned char *e = buf + 20 + i*16;
         if (e + 16 > buf + got) break;
         unsigned short krel = *(unsigned short*)(e+0x00);
         unsigned int vlen   = *(unsigned int*)(e+0x04);
@@ -674,7 +674,7 @@ static int apply_masks_checked(int pid, unsigned long text_base, unsigned long m
 }
 #endif
 
-/* STRICT gates (v4): PS5 eboot.bin modules start with the interpreter
+/* STRICT gates (v5): PS5 eboot.bin modules start with the interpreter
  * string "/libexec/ld-elf." at mapbase (the ELF header sits after it),
  * NOT with ELF magic \u2014 v3's ELF check therefore refused a correct base.
  * Gate 1: ld-elf string at base + sane module size. Gate 2: APP_VER 01.09
@@ -697,7 +697,7 @@ static int app_ver_from_app0(char *out, size_t outsz) {
         unsigned int count   = *(unsigned int*)(buf+0x10);
         if (magic != 0x46535000u || count > 512) { free(buf); continue; }
         for (unsigned e = 0; e < count; e++) {
-            unsigned char *en = buf + 0x20 + e*16;
+            unsigned char *en = buf + 20 + e*16;
             if (en + 16 > buf + got) break;
             unsigned short krel = *(unsigned short*)(en+0x00);
             unsigned int vlen   = *(unsigned int*)(en+0x04);
@@ -735,7 +735,11 @@ static int gates_ok(int pid, unsigned long text_base, unsigned long mod_size, co
     int rc = (title && title[0]) ? sfo_app_ver(title, app_ver, sizeof(app_ver)) : -1;
     log_line("sfo %s APP_VER=%s rc=%d", title ? title : "(none)", rc == 0 ? app_ver : "?", rc);
     if (rc != 0) {
-        log_line("GATE FAIL: APP_VER not readable — refusing (v2 warned and continued; v3 refuses)");
+        rc = app_ver_from_app0(app_ver, sizeof(app_ver));
+        log_line("app0 fallback APP_VER=%s rc=%d", rc == 0 ? app_ver : "?", rc);
+    }
+    if (rc != 0) {
+        log_line("GATE FAIL: APP_VER not readable via appmeta or /app0 — refusing all writes");
         return -1;
     }
     if (strncmp(app_ver, "01.09", 5)) {
@@ -747,9 +751,9 @@ static int gates_ok(int pid, unsigned long text_base, unsigned long mod_size, co
 }
 
 int main(void) {
-    notify("Bloodborne unlock v4 started");
+    notify("Bloodborne unlock v5 started");
     logf = fopen("/data/bb-unlock.log", "a");
-    log_line("bb-unlock v4 starting pid=%d res_mode=%d (%dx%d)", (int)getpid(), BB_RES_MODE, BB_RES_W, BB_RES_H);
+    log_line("bb-unlock v5 starting pid=%d res_mode=%d (%dx%d)", (int)getpid(), BB_RES_MODE, BB_RES_W, BB_RES_H);
     /* fps60-style watcher: wait for the game to START, then patch once.
      * Poll fast (100ms) while waiting, like fps60's 10x/sec watcher. */
     int target = -1;
@@ -761,20 +765,20 @@ int main(void) {
         target = -1;
         if (elapsed_ms == 0) {
             log_line("waiting for Bloodborne to start (send payload, then launch game)");
-            notify("BB unlock v4: waiting... launch Bloodborne now");
+            notify("BB unlock v5: waiting... launch Bloodborne now");
         }
         usleep(100000);
         elapsed_ms += 100;
     }
     if (target < 0) {
         log_line("TIMEOUT 180s: Bloodborne never started/found (see log)");
-        notify("BB unlock v4: game not found — send /data/bb-unlock.log");
+        notify("BB unlock v5: game not found — send /data/bb-unlock.log");
         if (logf) fclose(logf);
         return 1;
     }
     log_line("game started: pid=%d title=%s text_base=0x%lx mod_size=0x%lx", target, title, text_base, mod_size);
     if (gates_ok(target, text_base, mod_size, title) != 0) {
-        notify("BB unlock v4: safety gate refused — see log");
+        notify("BB unlock v5: safety gate refused — see log");
         if (logf) fclose(logf);
         return 1;
     }
@@ -809,8 +813,8 @@ int main(void) {
 #endif
 #endif
     log_line("done rc=%d", rc);
-    if (rc == 0) notify("Bloodborne: FPS unlocked + patches applied (v4)");
-    else notify("BB unlock v4: stopped on error — check /data/bb-unlock.log");
+    if (rc == 0) notify("Bloodborne: FPS unlocked + patches applied (v5)");
+    else notify("BB unlock v5: stopped on error — check /data/bb-unlock.log");
     if (logf) fclose(logf);
     return rc;
 }
