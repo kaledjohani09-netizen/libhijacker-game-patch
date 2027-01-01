@@ -1,5 +1,7 @@
 # Bloodborne 1.09 FPS-Unlock — PS5 Firmware 14.23 — Complete Reference
 
+> **النسخة العربية الكاملة من هذا المرجع:** [README-AR.md](README-AR.md)
+
 > **Status: WORKING.** `bb_unlock.elf` (v5, FPS-only) was confirmed running at a
 > stable 60 FPS on a real PS5 on firmware **14.23**, game title **CUSA03173**,
 > on 2027-01-01. This README is the full reference: what this is, how the
