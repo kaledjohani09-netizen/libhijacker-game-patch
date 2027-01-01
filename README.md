@@ -9,6 +9,15 @@
 > exactly what to do in every situation ("if X happens, do Y because Z"), and
 > how to add a new patch or a whole new payload app to this fork.
 
+> **v6 update (2027-01-01, field fixes):** the payload is now a **persistent
+> watcher** — send it **once per console boot** and it auto-patches **every**
+> Bloodborne launch (no resending after closing the game). It also waits
+> **15 seconds after detecting the game** before writing anything, so the
+> game's audio finishes initializing first. This fixes the known Lance-patch
+> side effect where applying during audio init makes hit/roll/footstep
+> sounds go missing. See Troubleshooting rows "Sound effects missing" and
+> "Must resend after closing the game".
+
 ---
 
 ## Table of Contents
@@ -341,6 +350,9 @@ after each boot if you want it again.
 | Picture broken / wrong resolution after 2K | Kyo 1440p patch expects PS4-Pro-mode presentation; on plain back-compat it may misbehave | Reboot, use `bb_unlock.elf` or `bb_unlock_1080p.elf`. The 2K table is the least-proven piece — treat first run as a test, at the title screen |
 | Softlock in Laurence cinematic / QTE chapter (full variant) | Known Lance-patch side effect at unlocked FPS | Close game, reboot, use FPS-only build to pass that part (notes travel with the patch upstream) |
 | Log missing / empty | Payload never got to open `/data/bb-unlock.log` (crashed very early, or send failed) | Check notifications first; if `v5 started` never appeared, the elf never ran — go back to row 1 |
+
+| Sound effects missing / quiet (hits, rolls, footsteps) with patch on | Known Lance-patch side effect: applying the table while the game is still initializing audio breaks event SFX. Works fine without patch | Use **v6** (15s audio-init delay). If SFX still break: one clean boot **without** patch → load save → quit to main menu → close game **normally** (don't force-kill) → then patched boot. Changing audio language in settings also forces audio reload |
+| Must resend payload after closing/reopening the game | v5 exited after one apply (one-shot). Fixed in v6 | Use **v6**: send **once per console boot**, keep it resident. It re-arms automatically on every launch. Don't send it twice |
 
 General rule: **the log block is the diagnosis.** Notifications tell you
 *that* something happened; the log tells you *what*, line by line.

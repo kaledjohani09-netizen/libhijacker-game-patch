@@ -1,11 +1,18 @@
 
 /*
- * Bloodborne 1.09 — FPS-unlock payload for PS5 FW 14.23. Version 5.
+ * Bloodborne 1.09 — FPS-unlock payload for PS5 FW 14.23. Version 6.
  * Built with the MODERN sdk-nxg (prospero-clang), same family as
  * NexHEN/elfldr-nxg and this user's BrowserPS5 boot.elf. sdk-nxg ships
  * 14.xx kernel offsets, so 14.23 works here even though fps60 /
  * ps-patch-system / NeoEnabler binaries (13.60-tested, 359KB-7.9MB)
  * neither support 14.23 nor fit the 14.23 elfldr size limit.
+ *
+ * v6 changes (field fixes, user report 2027-01-01):
+ *  - PERSISTENT watcher: send ONCE per console boot; auto-patches every
+ *    launch (v5 exited after one apply, forcing a resend per launch).
+ *  - 15s audio-init delay after detection before any write: applying
+ *    Lance's table during audio init breaks hit/roll/footstep SFX.
+ *  - gates refused -> no retry on that launch (re-arms on next launch).
  *
  * v3 applies the fps60 patcher method (eladharels/ps5-60fps, FW 13.60)
  * adapted to this one-shot payload:
@@ -750,38 +757,19 @@ static int gates_ok(int pid, unsigned long text_base, unsigned long mod_size, co
     return 0;
 }
 
-int main(void) {
-    notify("Bloodborne unlock v5 started");
-    logf = fopen("/data/bb-unlock.log", "a");
-    log_line("bb-unlock v5 starting pid=%d res_mode=%d (%dx%d)", (int)getpid(), BB_RES_MODE, BB_RES_W, BB_RES_H);
-    /* fps60-style watcher: wait for the game to START, then patch once.
-     * Poll fast (100ms) while waiting, like fps60's 10x/sec watcher. */
-    int target = -1;
-    unsigned long text_base = 0, mod_size = 0;
-    char title[32] = {0};
-    int elapsed_ms = 0;
-    while (elapsed_ms < 180000 && target < 0) {
-        if (find_target(&target, &text_base, &mod_size, title, sizeof(title), 0)) break;
-        target = -1;
-        if (elapsed_ms == 0) {
-            log_line("waiting for Bloodborne to start (send payload, then launch game)");
-            notify("BB unlock v5: waiting... launch Bloodborne now");
-        }
-        usleep(100000);
-        elapsed_ms += 100;
+/* ---- v6 helpers: persistent watcher ---- */
+static int pid_exists(int pid) {
+    proc_list_t pl;
+    if (proc_list_get(&pl)) return 0;
+    struct kinfo_proc *ki; char *cur = NULL; int found = 0;
+    while ((ki = proc_list_next(&pl, &cur))) {
+        if ((int)ki->ki_pid == pid) { found = 1; break; }
     }
-    if (target < 0) {
-        log_line("TIMEOUT 180s: Bloodborne never started/found (see log)");
-        notify("BB unlock v5: game not found — send /data/bb-unlock.log");
-        if (logf) fclose(logf);
-        return 1;
-    }
-    log_line("game started: pid=%d title=%s text_base=0x%lx mod_size=0x%lx", target, title, text_base, mod_size);
-    if (gates_ok(target, text_base, mod_size, title) != 0) {
-        notify("BB unlock v5: safety gate refused — see log");
-        if (logf) fclose(logf);
-        return 1;
-    }
+    free(pl.buf);
+    return found;
+}
+
+static int apply_patches_for(int target, unsigned long text_base, unsigned long mod_size) {
     int rc = 0;
 #if BB_RES_MODE == 0
     /* Safe isolation test: Lance FPS table only. */
@@ -812,9 +800,78 @@ int main(void) {
     else if (apply_masks_checked(target, text_base, mod_size)) rc = 1;
 #endif
 #endif
-    log_line("done rc=%d", rc);
-    if (rc == 0) notify("Bloodborne: FPS unlocked + patches applied (v5)");
-    else notify("BB unlock v5: stopped on error — check /data/bb-unlock.log");
-    if (logf) fclose(logf);
     return rc;
+}
+
+int main(void) {
+    notify("Bloodborne unlock v6 started");
+    logf = fopen("/data/bb-unlock.log", "a");
+    log_line("bb-unlock v6 starting pid=%d res_mode=%d (%dx%d) - persistent watcher: send ONCE per console boot, auto-patches every game launch",
+             (int)getpid(), BB_RES_MODE, BB_RES_W, BB_RES_H);
+    /* v6 PERSISTENT watcher (fixes: "must resend after closing game"):
+     * send once, stay resident. Each launch: detect -> 15s audio-init
+     * delay -> gates -> apply -> monitor pid until it exits -> re-arm.
+     * No resend needed between launches. Do NOT send twice (two watchers
+     * would both apply; idempotent skip makes it harmless but wasteful). */
+    for (;;) {
+        int target = -1;
+        unsigned long text_base = 0, mod_size = 0;
+        char title[32] = {0};
+        int waited_ms = 0, announced = 0;
+        while (target < 0) {
+            if (find_target(&target, &text_base, &mod_size, title, sizeof(title), 0)) break;
+            target = -1;
+            if (!announced) {
+                log_line("waiting for Bloodborne to start (send payload once, then launch game anytime)");
+                notify("BB unlock v6: waiting... launch Bloodborne");
+                announced = 1;
+            }
+            usleep(100000);
+            waited_ms += 100;
+            if (waited_ms > 0 && waited_ms % 60000 == 0)
+                log_line("still waiting for Bloodborne (%ds)...", waited_ms / 1000);
+        }
+        log_line("game started: pid=%d title=%s text_base=0x%lx mod_size=0x%lx", target, title, text_base, mod_size);
+        /* Audio-init delay (fixes: missing hit/roll SFX with patch):
+         * applying Lance's table while the game is still initializing
+         * audio consistently breaks event sounds (hits, rolls, footsteps)
+         * on real hardware and emulators. Wait 15s after first detection
+         * so audio is initialized before any write. If SFX still break,
+         * user workaround: one clean boot WITHOUT patch -> load save ->
+         * quit to main menu -> close game normally -> then patched boot. */
+        notify("BB unlock v6: game found - waiting for sound init (~15s), then patching");
+        log_line("audio-init delay: waiting 15s before gates/writes (avoids missing-SFX bug)");
+        int delay_ms = 0, gone = 0;
+        while (delay_ms < 15000) {
+            usleep(500000);
+            delay_ms += 500;
+            if (!pid_exists(target)) { gone = 1; break; }
+        }
+        if (gone) {
+            log_line("game exited during audio-init delay - back to watcher");
+            continue;
+        }
+        {   /* re-resolve base/size after delay (same pid, stable, but cheap) */
+            unsigned long s2 = 0;
+            unsigned long nb = module_base(target, "eboot.bin", &s2, 0);
+            if (nb) { text_base = nb; if (s2) mod_size = s2; }
+        }
+        int rc = 0;
+        if (gates_ok(target, text_base, mod_size, title) != 0) {
+            log_line("gates refused for pid=%d - NOT retrying on this launch; close game to re-arm watcher", target);
+            notify("BB unlock v6: safety gate refused - see log");
+            rc = 1;
+        } else {
+            rc = apply_patches_for(target, text_base, mod_size);
+            log_line("done rc=%d", rc);
+            if (rc == 0) notify("Bloodborne: FPS unlocked + patches applied (v6)");
+            else notify("BB unlock v6: stopped on error - check /data/bb-unlock.log");
+        }
+        /* Monitor this pid until the game exits/crashes, then re-arm. */
+        log_line("watching pid=%d until it exits (close game anytime; next launch auto-patches)", target);
+        while (pid_exists(target)) usleep(1000000);
+        log_line("game pid=%d exited - watcher re-armed for next launch", target);
+        notify("BB unlock v6: game closed - launch again, patch reapplies automatically");
+    }
+    return 0; /* unreachable */
 }
