@@ -1,61 +1,24 @@
-# Bloodborne 1.09 FPS-unlock payload — PS5 FW 14.23 (sdk-nxg, v3)
+# Bloodborne Patch — PS5 FW 14.23
 
-One-shot payload: send ONE `.elf` to the console (elfldr on port 9021),
-launch Bloodborne 1.09, and the payload applies the FPS-unlock patch as
-the game starts. No daemon, no game-file changes. Frames are unlocked
-(not locked to 60) — Lance McDonald's table without the 1/60 lock block.
+This repository's GitHub Actions workflow builds one file, `bb_unlock.elf`, and uploads it in the artifact **`Bloodborne Patch`**. The supported game version is Bloodborne 1.09; the payload uses the existing FPS-unlock table only. It changes runtime memory and does not modify game files on disk.
 
-This fork was cleaned: the old libhijacker daemon tree (which cannot run
-on 14.23) was removed. What remains is the modern sdk-nxg payload in
-`payload-14.23/` plus the GitHub Actions build. Original project:
-illusionyy/libhijacker-game-patch (see LICENSE.txt). Patch tables come
-from that project (DoPatch_Bloodborne109) and, for 1440p, from Kyo via
-gasb07/NeoEnabler.
+## Scope and validation
 
-## Why v3
-
-- v1: game never found on 14.23 (broken PID enumeration).
-- v2: detection worked and writes landed, then the game crashed
-  (SIGSEGV) on return — v2 wrote blindly, with no byte verification.
-- v3: fps60-style patcher (eladharels/ps5-60fps, tested on FW 13.60)
-  adapted to 14.23 via sdk-nxg: patch applies at game start, every
-  write is preceded by a read-before logged to `/data/bb-unlock.log`,
-  already-patched lines are skipped, and strict gates (ELF magic at
-  module base + param.sfo APP_VER 01.09) must pass before any write.
-
-Ready-made 13.60 payloads cannot be used on 14.23: fps60.elf (448KB),
-NeoEnabler (359KB) and ps-patch-system (1.7-7.9MB) all exceed the 14.23
-elfldr transfer limit (~120000 bytes) and are not confirmed on 14.23.
+- The source includes title-ID and game-version checks before writes. A failed safety gate refuses the patch; do not bypass it.
+- The only documented hardware report is FPS-only v5 on one PS5 (FW 14.23, CUSA03173, game 1.09). The current v7 output is not thereby validated on another device or title ID.
+- No permanent audio fix is verified. The v6 15-second delay was removed in v7 after a reported crash/repatch loop; that does not prove the audio issue is fixed.
+- No resolution or anti-aliasing patch is included. The 1440p table was not confirmed in the tested PS5 back-compat mode, and the 1080p option was not verified on 14.23. The researched TAA preset uses ReShade with shadPS4, not a native PS5 ELF.
+- Runtime crashes remain possible. Use offline only and do not expose the ELF-loader port to the public internet.
 
 ## Build (GitHub Actions only)
 
-Push to `main` (or run the workflow manually) builds all variants with
-sdk-nxg and uploads artifact `Bloodborne-109-unlock-14.23`:
-https://github.com/kaledjohani09-netizen/libhijacker-game-patch/actions
+Run the `Build Bloodborne Patch (PS5 14.23)` workflow by pushing a relevant change to `main` or using manual dispatch. The artifact contains only `bb_unlock.elf`. The build checks entry point `0x0` and size below 120,000 bytes. Local builds are deliberately refused.
 
-## Variants
+## Use and logs
 
-- `bb_unlock.elf` — FPS table only. **Try this first** (isolation test).
-- `bb_unlock_full.elf` — full native patch (skip logos + DLC unlock,
-  motion-blur off, chromatic-aberration off, no-vsync), native resolution.
-- `bb_unlock_2k.elf` — full + Kyo 1440p resolution patch. Note: that
-  patch was written for PS4 Pro mode presentation; first run on PS5
-  back-compat is the test.
-- `bb_unlock_1080p.elf` — FPS + 1920x1080 two-word resolution change.
+1. Confirm FW 14.23, Bloodborne 1.09, and that the title ID is supported in `bb_unlock.c`.
+2. With NexHEN/elfldr-nxg listening on port 9021 and kstuff loaded, send only `bb_unlock.elf` to `PS5_IP:9021` using your usual raw-TCP sender.
+3. Launch the game. v7 is intended to apply its FPS table at game start and watch for later launches; send it once per console boot.
+4. Check notifications and `/data/bb-unlock.log`. If the game crashes, reboot to clear the in-memory patch and save the last log block for diagnosis.
 
-Supported title IDs: CUSA00900, CUSA00207, CUSA00208, CUSA00299,
-CUSA01363, CUSA03014, CUSA03023, CUSA03173, CUSA03179 (game ver 01.09).
-
-## Usage on 14.23
-
-1. Jailbreak with NexHEN (elfldr-nxg listening on 9021 + kstuff).
-2. Send ONE elf from the artifact, raw TCP to PS5_IP:9021 (same sender
-   as BrowserPS5).
-3. Launch Bloodborne within 180s (title screen is a good moment).
-   The payload waits for the game to start, verifies, then patches.
-4. Watch notifications. Full log: `/data/bb-unlock.log` — send the
-   last `bb-unlock v3` block if anything fails.
-
-Not yet tested on real 14.23 hardware — the first run is the test.
-If the game crashes after patching, reboot the console and try
-`bb_unlock.elf` (fps-only) next time.
+Rebooting clears the runtime patch. Treat every device/title combination not listed in the field report as unverified.

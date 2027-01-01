@@ -2,23 +2,17 @@
 
 > **النسخة العربية الكاملة من هذا المرجع:** [README-AR.md](README-AR.md)
 
-> **Status: WORKING.** `bb_unlock.elf` (v5, FPS-only) was confirmed running at a
-> stable 60 FPS on a real PS5 on firmware **14.23**, game title **CUSA03173**,
-> on 2027-01-01. This README is the full reference: what this is, how the
-> 14.xx firmware series differs, why each version (v1–v5) failed or succeeded,
-> exactly what to do in every situation ("if X happens, do Y because Z"), and
-> how to add a new patch or a whole new payload app to this fork.
+> **Field-test scope:** the FPS-only v5 payload was reported running at a stable
+> 60 FPS on one PS5 (firmware **14.23**, Bloodborne **CUSA03173**, game 1.09) on
+> 2027-01-01. That report does not validate the current v7 payload or another
+> title ID/device. This README retains the detailed reference and test cautions.
 
-> **v6 update (2027-01-01, field fixes):** the payload is now a **persistent
-> watcher** — send it **once per console boot** and it auto-patches **every**
-> Bloodborne launch (no resending after closing the game). It also waits
-> **15 seconds after detecting the game** before writing anything, so the
-> game's audio finishes initializing first. This fixes the known Lance-patch
-> side effect where applying during audio init makes hit/roll/footstep
-> sounds go missing. See Troubleshooting rows "Sound effects missing" and
-> "Must resend after closing the game".
+> **Audio status:** no permanent audio fix has been verified in this payload.
+> The v6 15-second delay was removed in v7 after a reported crash/repatch loop;
+> this change is not evidence that v7 repairs missing sound effects. Reported
+> clean-exit or audio-language workarounds are not guaranteed permanent fixes.
 
-> **v7 update (2027-01-01, crash-loop fix):** v6's 15-second audio delay caused an infinite crash loop on the test console (log proof: 128/128 writes OK, game exited immediately after every apply, watcher re-patched each relaunch). v7 removes the delay (applies at game start, the proven v5 timing), keeps the persistent watcher (send once per boot), and adds a crash guard: if the game dies within 60 seconds of a successful apply, auto-patch turns itself OFF for that boot instead of looping. **v6 is deprecated — do not use it.**
+> **v7 update (2027-01-01, crash-loop fix):** v6's 15-second audio delay caused an infinite crash loop on the test console (log proof: 128/128 writes OK, game exited immediately after every apply, watcher re-patched each relaunch). v7 removes the delay (applies at game start, the proven v5 timing), keeps the persistent watcher (send once per boot), and adds a crash guard: if the game dies within 60 seconds of a successful apply, auto-patch turns itself OFF for that boot instead of looping. **Audio is not fixed by this change; v7 itself is not confirmed on every device.**
 
 ---
 
@@ -93,15 +87,15 @@ Four concrete changes on 14.xx (observed/used during this project):
    this, which is why the payload uses them instead of raw memory access.
 3. **The ELF loader transfer limit is small on 14.23.** Payloads are sent to
    elfldr (port 9021) through a limited-size transfer; in practice files must
-   stay **under ~120,000 bytes**. This project's builds are 115,952 bytes and
-   `build.sh` refuses anything ≥ 120,000. This single limit rules out most
-   ready-made 13.60 tools (section 4).
+   stay **under ~120,000 bytes**. The current GitHub build refuses anything
+   ≥ 120,000; its final size is reported by the workflow, not assumed here.
+   This single limit rules out most ready-made 13.60 tools (section 4).
 4. **Entry point must be 0.** On 14.23 the loader jumps to entry `0x0` of the
    received image. The SDK's default link order puts the C runtime start
    (`_start`) *after* your code, so `main` lands at 0 and the console crashes
    before any of your code runs. The fix used here: compile to an object file
    and link manually with `crt1.o` **first**. `build.sh` verifies
-   `entry == 0x0` for every variant and fails the build otherwise.
+   `entry == 0x0` for the single output and fails the build otherwise.
 
 ### 2.3 Where 14.23 sits
 
@@ -147,7 +141,7 @@ All of these were checked against their official READMEs/releases:
 **But their methods are gold.** fps60's *patcher method* (resolve every
 address first, read-before-log every line, apply at game start, pattern-scan
 for masked writes) is exactly what v3+ adopted — reimplemented inside our
-115,952-byte payload, which fits 14.23 and uses sdk-nxg's 14.xx offsets.
+compact payload intended for 14.23 and built with sdk-nxg's 14.xx offsets; the workflow verifies the actual size.
 NeoEnabler contributed the real Kyo 1440p table for the 2K variant.
 
 ---
@@ -283,58 +277,56 @@ proven-safe point is the FPS-only build at stable 60.
 
 ## 7. The files in this fork
 
-```
-README.md                      ← you are here (full reference)
-LICENSE.txt                    ← upstream license (keep it)
+```text
+README.md                      ← full reference (English)
+README-AR.md                   ← full reference (Arabic)
+LICENSE.txt                    ← upstream license
 .github/workflows/
-  build-bb-unlock.yml          ← builds all variants on push to main / manual run
-  cmake.yml                    ← leftover upstream workflow (does nothing useful now)
+  build-bb-unlock.yml          ← GitHub Actions build; one ELF artifact only
 payload-14.23/
-  bb_unlock.c                  ← the payload source (v5, ~820 lines)
-  build.sh                     ← builds 4 variants, enforces entry==0x0 and <120000 bytes
-  README.md                    ← short copy of the top-level summary
+  bb_unlock.c                  ← Bloodborne payload source (v7)
+  build.sh                     ← GitHub-Actions-only build of bb_unlock.elf
+  README.md                    ← payload scope, limitations, and test notes
 ```
 
-The old libhijacker daemon tree (daemon, libhijacker, include, extern,
-shellcode, spawner, stubber, ftp, crt, test_elf, data, old build scripts)
-was **deleted** in v3: it cannot run on 14.23 (section 3) and only confused
-contributors. Git history still contains it if ever needed.
+The obsolete upstream CMake workflow was removed so it cannot produce a second,
+unrelated build/release output in this fork.
+
 
 ---
 
-## 8. Variants you can download
+## 8. Artifact
 
-From the GitHub Actions artifact **`Bloodborne-109-unlock-14.23`**:
+The GitHub Actions artifact is named **`Bloodborne Patch`** and contains one file:
 
-| File | Contents | When to use |
+| File | Contents | Test status |
 |---|---|---|
-| `bb_unlock.elf` | FPS table only (128 writes) | **Default. Proven on 14.23.** Start here. |
-| `bb_unlock_full.elf` | + skip-logos/DLC unlock, motion-blur off, chromatic-aberration off, no-VSync | Want the extras; native resolution. No-VSync = >60 possible on 120 Hz, with softlock/physics caveats |
-| `bb_unlock_2k.elf` | full + Kyo 1440p table (67 fixed writes + 5 pattern-scanned) | Want 2560×1440. That patch was written for PS4-Pro-mode presentation — first run is the test; if the picture breaks, reboot and use `bb_unlock.elf` |
-| `bb_unlock_1080p.elf` | FPS table + two-word 1920×1080 change | Middle ground if 2K misbehaves |
+| `bb_unlock.elf` | Existing FPS-unlock table only. No resolution, AA, or audio-fix table. | The field report is for v5 on one PS5 (14.23, CUSA03173, game 1.09); the current v7 build still needs device testing. |
 
-All four: 115,952 bytes, entry `0x0`, built by GitHub Actions from this repo.
+The build checks ELF entry point `0x0` and size below 120,000 bytes. These checks
+are not a guarantee that every console/title ID/game installation will run it safely.
+
 
 ---
 
 ## 9. How to use it on your console
 
-1. Jailbreak with **NexHEN** (elfldr-nxg listening on port 9021, kstuff loaded).
-2. Send **one** `.elf` from the artifact to `PS5_IP:9021` — raw TCP, same
-   sender you use for BrowserPS5 (e.g. Payload Manager or `socat`).
-3. **Then launch Bloodborne** (within 180 s). The payload is a watcher: it
-   waits for the game to *start* and patches once at startup. Sending it
-   while the game already runs also works (it detects the running process),
-   but launch-after-send is the tested path.
-4. Watch notifications: `v5 started` → `waiting... launch Bloodborne` →
-   `FPS unlocked + patches applied (v5)` (or a refusal/error message).
-5. Full evidence trail: `/data/bb-unlock.log`. Each run appends a block
-   starting with `bb-unlock v5 starting …`. If anything goes wrong, send
-   the **last** such block — it contains the detected process, base, gate
-   results, and the before-bytes of every single write.
+1. Confirm the console is on PS5 firmware 14.23, the game is Bloodborne 1.09,
+   and its title ID is one of those in `payload-14.23/bb_unlock.c`. The documented
+   field test used CUSA03173; other supported IDs are not the same as a hardware test.
+2. Jailbreak with **NexHEN** (elfldr-nxg listening on port 9021, kstuff loaded).
+3. Download the `Bloodborne Patch` artifact from GitHub Actions and send only
+   `bb_unlock.elf` to `PS5_IP:9021` using your usual raw-TCP payload sender.
+4. Launch Bloodborne. The v7 payload waits for the game, applies its checked FPS
+   table at game start, and keeps watching for later launches. Send it once per
+   console boot; do not send duplicate copies.
+5. Check notifications and `/data/bb-unlock.log`. If anything fails or the game
+   crashes, reboot to clear the in-memory patch and keep the last log block for
+   diagnosis. This payload has not been validated on your specific device yet.
 
-Rebooting the console removes all patches (memory only). Re-send the elf
-after each boot if you want it again.
+The payload changes runtime memory only; it does not install or modify game files
+on disk. Use offline only, and do not expose the ELF-loader port to the public internet.
+
 
 ---
 
@@ -349,14 +341,14 @@ after each boot if you want it again.
 | `patched with errors` / table aborted at line N | Read-before failed or a write failed at that line; later lines were **not** written | Send the log block. The `was=` bytes at the failing line usually reveal why (wrong version → bytes differ everywhere; protected page → read/write errno) |
 | Game crashes right after patch notification | A write in the applied set is bad for this exact build/region (the v2 failure mode) | Reboot console (clears patch). Re-try with `bb_unlock.elf` (smallest table). Send the log block — read-before bytes show exactly what was overwritten |
 | FPS still 30 after "applied" | Patch applied but game reads its frame setting before our write on this boot, or display is 30 Hz | Restart the **game** (close → launch) with payload sent first; check TV refresh settings |
-| Picture broken / wrong resolution after 2K | Kyo 1440p patch expects PS4-Pro-mode presentation; on plain back-compat it may misbehave | Reboot, use `bb_unlock.elf` or `bb_unlock_1080p.elf`. The 2K table is the least-proven piece — treat first run as a test, at the title screen |
-| Softlock in Laurence cinematic / QTE chapter (full variant) | Known Lance-patch side effect at unlocked FPS | Close game, reboot, use FPS-only build to pass that part (notes travel with the patch upstream) |
-| Log missing / empty | Payload never got to open `/data/bb-unlock.log` (crashed very early, or send failed) | Check notifications first; if `v5 started` never appeared, the elf never ran — go back to row 1 |
+| Resolution looks low or unchanged | This one-file artifact intentionally contains no resolution patch; Bloodborne also uses dynamic resolution | Do not try an old 2K/1080p payload with this build. Reboot to clear any earlier in-memory changes; the current ELF changes FPS only |
+| Softlock in a cinematic or QTE | Unlocked FPS can have game-specific timing side effects | Close the game and reboot to clear the in-memory patch; the current artifact contains only the FPS table |
+| Log missing / empty | Payload never got to open `/data/bb-unlock.log` (crashed very early, or send failed) | Check notifications first; if `v7 started` never appeared, the elf never ran — go back to row 1 |
 
-| Sound effects missing / quiet (hits, rolls, footsteps) with patch on | Known Lance-patch side effect: applying the table while the game is still initializing audio breaks event SFX. Works fine without patch | Use **v6** (15s audio-init delay). If SFX still break: one clean boot **without** patch → load save → quit to main menu → close game **normally** (don't force-kill) → then patched boot. Changing audio language in settings also forces audio reload |
-| Must resend payload after closing/reopening the game | v5 exited after one apply (one-shot). Fixed in v6 | Use **v6**: send **once per console boot**, keep it resident. It re-arms automatically on every launch. Don't send it twice |
+| Sound effects missing / quiet (hits, rolls, footsteps) with patch on | No permanent audio fix has been verified. The v6 delay was removed in v7 after a reported crash/repatch loop; this does not prove the sound issue is fixed | Reboot to clear the patch and compare without it. A clean exit or changing audio language has been reported as a workaround, but is not guaranteed and is not a permanent ELF fix |
+| Must resend payload after closing/reopening the game | v7 keeps the watcher active and re-arms after a normal game exit | Send v7 once per console boot; it is intended to reapply on later game launches. This behavior still needs testing on your device |
 
-| Game crashes right after patch (v6 crash loop) | v6's 15s audio delay moved writes into mid-gameplay (hot code); game died after 128/128 good writes and the watcher re-patched every relaunch | Use **v7**: no delay, applies at game start like proven v5. Crash guard: if the game dies <60s after a good apply, auto-patch turns OFF for that boot (reboot + resend to retry). Always launch game from title screen right after sending |
+| Game crashes after patch | A bad or incompatible write may crash the game; v7 also includes a guard that disables auto-patching for this payload run if the game exits within 60 seconds after a successful apply | Reboot to clear the in-memory patch. Do not keep resending into a crash loop. Save the log block and verify title ID and game version before another test |
 
 General rule: **the log block is the diagnosis.** Notifications tell you
 *that* something happened; the log tells you *what*, line by line.
@@ -394,16 +386,14 @@ in this payload.
    ```
    Keep the `else if` chain: tables apply in order and stop at the first
    failure, so a bad new table can't corrupt state silently.
-5. **Decide which variant(s) include it.** FPS-only (`BB_RES_MODE=0`) must
-   stay minimal — it's the proven safe fallback. Put new/risky tables in
-   `full`/`2k` first; promote only after a hardware test.
-6. **Mind the size budget.** Current build: 115,952 / <120,000 bytes. A big
-   new table (the 736-byte 1440p write is the cautionary example) can push
-   you over. `build.sh` will fail loudly — that's the signal to slim down
-   (e.g. store repeated `0x90` runs as separate 1-byte lines like the FPS
-   table does, instead of long arrays).
-7. **Commit and push to `main`** (or run the workflow manually). GitHub
-   Actions builds all variants; download the artifact and test on hardware.
+5. **Keep this output conservative.** The current GitHub build uses
+   `BB_RES_MODE=0` and includes only the FPS table. Do not add resolution,
+   AA, audio, or other unverified tables without separate research and hardware testing.
+6. **Mind the size budget.** The 14.23 loader limit used here is below
+   120,000 bytes. `build.sh` rejects an ELF at or above that limit; do not
+   weaken the check to fit an unverified patch.
+7. **Build only through GitHub Actions** (push the authorized change or run
+   the workflow manually). It uploads the single `bb_unlock.elf` artifact.
 8. **Test order:** (a) title screen, FPS-only unaffected; (b) your new
    variant; (c) check `/data/bb-unlock.log` — every line should show
    plausible `was=` bytes and `write=0`. If a line's `was=` looks like
@@ -438,12 +428,11 @@ e.g. a settings app, a different game's unlocker, or a utility.
      `-lSceSystemService` if you use big-app detection.
    - Log everything important to `/data/<your-name>.log`; notify start and
      result. Future-you debugging a crash needs that log.
-3. **Add a `build_one` line** (or a `build.sh` block) producing
-   `<name>.elf`, and add it to the `sha256sum` line.
-4. **Update `.github/workflows/build-bb-unlock.yml`** only if paths change;
-   it already triggers on `payload-14.23/**` pushes to `main` and uploads
-   the whole dist folder as the artifact. New files in `dist/` are picked
-   up automatically (`path: ${{ runner.temp }}/dist/*`).
+3. Update the single-output build deliberately; this project is configured
+   to produce only `bb_unlock.elf` through GitHub Actions.
+4. **Update `.github/workflows/build-bb-unlock.yml`** only when necessary;
+   it triggers on relevant pushes to `main` or manual dispatch and uploads only
+   `bb_unlock.elf` as `Bloodborne Patch`.
 5. **Build via GitHub Actions** (push to `main` or manual workflow run),
    download the artifact, verify entry/size, then hardware-test:
    title-screen first, log review second, gameplay third.
@@ -467,18 +456,13 @@ exceeding the elfldr size limit (section 4).
 
 - Trigger: push to `main` touching `payload-14.23/**` or the workflow, or
   manual *Run workflow* (`workflow_dispatch`).
-- Runner installs LLVM 20, clones `ps-payload-dev/sdk-nxg`, installs it with
-  `NO_SETENV=1 make ps5 clean install`, then runs
+- The runner installs LLVM 20 and `ps-payload-dev/sdk-nxg`, then runs
   `bash payload-14.23/build.sh "$RUNNER_TEMP/dist"`.
-- `build.sh` compiles `bb_unlock.c` four times with different
-  `-DBB_RES_MODE` values, links each with `crt1.o` first, strips, and
-  **fails the build** if entry ≠ `0x0` or size ≥ 120,000.
-- Artifact: `Bloodborne-109-unlock-14.23` (the 4 elfs + `SHA256SUMS.txt`),
-  retention 90 days.
-- Local builds are possible for *checking* (`PS5_PAYLOAD_SDK=<sdk> bash
-  payload-14.23/build.sh`), but the deliverable is always the GitHub
-  artifact — hashes differ by build path, and the artifact is the
-  reproducible, shareable truth.
+- `build.sh` compiles only the FPS-only payload with `BB_RES_MODE=0`, links
+  `crt1.o` first, and fails if entry is not `0x0` or size is 120,000 bytes or more.
+- The artifact is named **`Bloodborne Patch`** and contains only `bb_unlock.elf`.
+- Local builds are deliberately refused. Do not build the ELF outside GitHub Actions.
+
 
 ---
 
@@ -486,10 +470,10 @@ exceeding the elfldr size limit (section 4).
 
 - **Hardware-tested:** FPS-only variant on one real PS5, FW 14.23,
   CUSA03173, Bloodborne 1.09 → stable 60 FPS (2027-01-01).
-- **Not yet hardware-tested:** `full`, `2k`, and `1080p` variants on 14.23.
-  They share the proven detection/gate/write machinery, but their extra
-  tables are first-run tests. The 2K table additionally assumes
-  PS4-Pro-mode presentation semantics.
+- **Current v7 build:** its behavior must be tested by the user on the exact
+  title ID/device. The hardware report applies to v5, not v7.
+- **Not included:** resolution and AA patches. No resolution or AA change is
+  claimed by this artifact; audio repair is also unverified.
 - **Memory-only:** nothing on disk changes; reboot = clean state. Worst
   realistic outcome of a bad patch is a game crash → reboot console.
 - **Offline play only.** Modifying a running game's memory during online

@@ -1,11 +1,4 @@
-name: Build Bloodborne unlock payload (14.23, sdk-nxg)
-
-# Same toolchain as this user's BrowserPS5-14.xx-14.23 workflow:
-# modern ps-payload-dev/sdk-nxg (prospero-clang) — the old
-# ps5-payload-sdk v0.50 CRT crashes on 14.23 before main().
-# Builds ONE-SHOT payloads (no daemon): find Bloodborne 1.09,
-# suspend, write patches, resume. Enforces <120000 bytes for the
-# 14.23 elfldr transfer limit and entry == 0x0.
+name: Build Bloodborne Patch (PS5 14.23)
 
 on:
   workflow_dispatch:
@@ -49,16 +42,18 @@ jobs:
           echo "PS5_PAYLOAD_SDK=$RUNNER_TEMP/sdk5" >> "$GITHUB_ENV"
           echo "PATH=$RUNNER_TEMP/sdk5/bin:$PATH" >> "$GITHUB_ENV"
 
-      - name: Build payloads (native + 2K)
+      - name: Build single Bloodborne payload
         shell: bash
         run: |
           set -euo pipefail
           bash payload-14.23/build.sh "$RUNNER_TEMP/dist"
+          test "$(find "$RUNNER_TEMP/dist" -maxdepth 1 -type f | wc -l)" -eq 1
+          test -f "$RUNNER_TEMP/dist/bb_unlock.elf"
 
-      - name: Upload artifacts
+      - name: Upload Bloodborne Patch
         uses: actions/upload-artifact@v4
         with:
-          name: Bloodborne-109-unlock-14.23
-          path: ${{ runner.temp }}/dist/*
+          name: Bloodborne Patch
+          path: ${{ runner.temp }}/dist/bb_unlock.elf
           if-no-files-found: error
           retention-days: 90
