@@ -1,6 +1,6 @@
 
 /*
- * Bloodborne 1.09 — FPS-unlock payload for PS5 FW 14.23. Version 3.
+ * Bloodborne 1.09 — FPS-unlock payload for PS5 FW 14.23. Version 4.
  * Built with the MODERN sdk-nxg (prospero-clang), same family as
  * NexHEN/elfldr-nxg and this user's BrowserPS5 boot.elf. sdk-nxg ships
  * 14.xx kernel offsets, so 14.23 works here even though fps60 /
@@ -111,8 +111,18 @@ static int title_printable(const char *t) {
  *      u16 key_rel, u16 fmt, u32 len, u32 maxlen, u32 data_rel) ---- */
 static int sfo_app_ver(const char *title_id, char *out, size_t outsz) {
     char path[512];
-    snprintf(path, sizeof(path), "/system_data/priv/appmeta/%s/param.sfo", title_id);
-    int fd = open(path, O_RDONLY);
+    static const char *roots[] = {"/user/appmeta", "/system_data/priv/appmeta",
+                                  "/mnt/ext0/user/appmeta", "/mnt/ext1/user/appmeta",
+                                  "/user/app", "/user/patch"};
+    static const char *files[] = {"param.sfo", "sce_sys/param.sfo"};
+    int fd = -1;
+    for (unsigned r = 0; r < sizeof(roots)/sizeof(roots[0]) && fd < 0; r++)
+        for (unsigned f = 0; f < sizeof(files)/sizeof(files[0]); f++) {
+            snprintf(path, sizeof(path), "%s/%s/%s", roots[r], title_id, files[f]);
+            fd = open(path, O_RDONLY);
+            if (fd >= 0) break;
+        }
+    if (fd < 0) return -1;
     if (fd < 0) return -1;
     struct stat st;
     if (fstat(fd, &st) < 0 || st.st_size < 0x200 || st.st_size > 1024*1024) { close(fd); return -1; }
@@ -664,20 +674,63 @@ static int apply_masks_checked(int pid, unsigned long text_base, unsigned long m
 }
 #endif
 
-/* STRICT gates: ELF magic at base + APP_VER 01.09 required. Returns 0 ok. */
-static int gates_ok(int pid, unsigned long text_base, const char *title) {
-    unsigned char hdr[16] = {0};
+/* STRICT gates (v4): PS5 eboot.bin modules start with the interpreter
+ * string "/libexec/ld-elf." at mapbase (the ELF header sits after it),
+ * NOT with ELF magic \u2014 v3's ELF check therefore refused a correct base.
+ * Gate 1: ld-elf string at base + sane module size. Gate 2: APP_VER 01.09
+ * via param.sfo (multi-path), else via /app0/sce_sys/param.sfo in-process.
+ * Any failure refuses ALL writes. Returns 0 ok. */
+static int app_ver_from_app0(char *out, size_t outsz) {
+    static const char *paths[] = {"/app0/sce_sys/param.sfo", "/app0/param.sfo"};
+    for (unsigned i = 0; i < sizeof(paths)/sizeof(paths[0]); i++) {
+        int fd = open(paths[i], O_RDONLY);
+        if (fd < 0) continue;
+        struct stat st;
+        if (fstat(fd, &st) < 0 || st.st_size < 0x200 || st.st_size > 1024*1024) { close(fd); continue; }
+        unsigned char *buf = malloc(st.st_size);
+        if (!buf) { close(fd); continue; }
+        ssize_t got = read(fd, buf, st.st_size); close(fd);
+        if (got < 0x200) { free(buf); continue; }
+        unsigned int magic   = *(unsigned int*)(buf+0x00);
+        unsigned int key_off = *(unsigned int*)(buf+0x08);
+        unsigned int data_off= *(unsigned int*)(buf+0x0c);
+        unsigned int count   = *(unsigned int*)(buf+0x10);
+        if (magic != 0x46535000u || count > 512) { free(buf); continue; }
+        for (unsigned e = 0; e < count; e++) {
+            unsigned char *en = buf + 0x20 + e*16;
+            if (en + 16 > buf + got) break;
+            unsigned short krel = *(unsigned short*)(en+0x00);
+            unsigned int vlen   = *(unsigned int*)(en+0x04);
+            unsigned int rel    = *(unsigned int*)(en+0x0c) + data_off;
+            unsigned int kpos   = key_off + krel;
+            if (kpos >= (unsigned)got || rel + vlen > (unsigned)got) continue;
+            if (!strncmp((const char*)(buf+kpos), "APP_VER", 8)) {
+                size_t c = vlen < outsz-1 ? vlen : outsz-1;
+                memcpy(out, buf+rel, c); out[c] = 0;
+                free(buf); return 0;
+            }
+        }
+        free(buf);
+    }
+    return -1;
+}
+static int gates_ok(int pid, unsigned long text_base, unsigned long mod_size, const char *title) {
+    unsigned char hdr[32] = {0};
     if (kernel_proc_copyout(pid, text_base, hdr, sizeof(hdr)) != 0) {
-        log_line("GATE FAIL: cannot read module base (errno=%d) — refusing to write", errno);
+        log_line("GATE FAIL: cannot read module base (errno=%d) \u2014 refusing to write", errno);
         return -1;
     }
-    log_line("eboot first16: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x",
-             hdr[0],hdr[1],hdr[2],hdr[3],hdr[4],hdr[5],hdr[6],hdr[7],
-             hdr[8],hdr[9],hdr[10],hdr[11],hdr[12],hdr[13],hdr[14],hdr[15]);
-    if (memcmp(hdr, "\x7f" "ELF", 4) != 0) {
-        log_line("GATE FAIL: no ELF magic at base 0x%lx — wrong base/process, refusing", text_base);
+    log_line("eboot first32: %.32s | %02x %02x %02x %02x",
+             hdr, hdr[0], hdr[1], hdr[2], hdr[3]);
+    if (memcmp(hdr, "/libexec/ld-elf.", 16) != 0) {
+        log_line("GATE FAIL: base 0x%lx does not start with /libexec/ld-elf. \u2014 wrong base/process, refusing", text_base);
         return -1;
     }
+    if (mod_size < 0x1000000UL || mod_size > 0x20000000UL) {
+        log_line("GATE FAIL: implausible module size 0x%lx \u2014 refusing", mod_size);
+        return -1;
+    }
+    log_line("gate1 OK: ld-elf interpreter at base 0x%lx, module size 0x%lx", text_base, mod_size);
     char app_ver[16] = {0};
     int rc = (title && title[0]) ? sfo_app_ver(title, app_ver, sizeof(app_ver)) : -1;
     log_line("sfo %s APP_VER=%s rc=%d", title ? title : "(none)", rc == 0 ? app_ver : "?", rc);
@@ -689,14 +742,14 @@ static int gates_ok(int pid, unsigned long text_base, const char *title) {
         log_line("GATE FAIL: APP_VER=%s is not 01.09 — offsets are for 1.09 only", app_ver);
         return -1;
     }
-    log_line("gates OK: ELF magic present, APP_VER 01.09");
+    log_line("gates OK: ld-elf base verified, APP_VER 01.09");
     return 0;
 }
 
 int main(void) {
-    notify("Bloodborne unlock v3 started");
+    notify("Bloodborne unlock v4 started");
     logf = fopen("/data/bb-unlock.log", "a");
-    log_line("bb-unlock v3 starting pid=%d res_mode=%d (%dx%d)", (int)getpid(), BB_RES_MODE, BB_RES_W, BB_RES_H);
+    log_line("bb-unlock v4 starting pid=%d res_mode=%d (%dx%d)", (int)getpid(), BB_RES_MODE, BB_RES_W, BB_RES_H);
     /* fps60-style watcher: wait for the game to START, then patch once.
      * Poll fast (100ms) while waiting, like fps60's 10x/sec watcher. */
     int target = -1;
@@ -708,20 +761,20 @@ int main(void) {
         target = -1;
         if (elapsed_ms == 0) {
             log_line("waiting for Bloodborne to start (send payload, then launch game)");
-            notify("BB unlock v3: waiting... launch Bloodborne now");
+            notify("BB unlock v4: waiting... launch Bloodborne now");
         }
         usleep(100000);
         elapsed_ms += 100;
     }
     if (target < 0) {
         log_line("TIMEOUT 180s: Bloodborne never started/found (see log)");
-        notify("BB unlock v3: game not found — send /data/bb-unlock.log");
+        notify("BB unlock v4: game not found — send /data/bb-unlock.log");
         if (logf) fclose(logf);
         return 1;
     }
     log_line("game started: pid=%d title=%s text_base=0x%lx mod_size=0x%lx", target, title, text_base, mod_size);
-    if (gates_ok(target, text_base, title) != 0) {
-        notify("BB unlock v3: safety gate refused — see log");
+    if (gates_ok(target, text_base, mod_size, title) != 0) {
+        notify("BB unlock v4: safety gate refused — see log");
         if (logf) fclose(logf);
         return 1;
     }
@@ -756,8 +809,8 @@ int main(void) {
 #endif
 #endif
     log_line("done rc=%d", rc);
-    if (rc == 0) notify("Bloodborne: FPS unlocked + patches applied (v3)");
-    else notify("BB unlock v3: stopped on error — check /data/bb-unlock.log");
+    if (rc == 0) notify("Bloodborne: FPS unlocked + patches applied (v4)");
+    else notify("BB unlock v4: stopped on error — check /data/bb-unlock.log");
     if (logf) fclose(logf);
     return rc;
 }
